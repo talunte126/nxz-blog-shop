@@ -367,6 +367,26 @@ textarea { resize: vertical; line-height: 1.55; }
 .empty-state { text-align: center; padding: 4rem 1rem; }
 .empty-state h1 { font-size: 4rem; color: var(--accent); margin: 0; }
 
+/* Categories */
+.cat-bar { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0 0 1.2rem; }
+.cat-chip { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.32rem 0.8rem; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font-size: 0.88rem; }
+.cat-chip:hover { text-decoration: none; border-color: var(--accent); color: var(--accent-dark); background: var(--accent-soft); }
+.cat-chip.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-dark); font-weight: 600; }
+.cat-chip .count { font-size: 0.76rem; opacity: 0.75; }
+.filter-note { margin: -0.5rem 0 1.1rem; }
+.card-cat { display: inline-block; align-self: flex-start; font-size: 0.74rem; padding: 0.08rem 0.55rem; border-radius: 999px; background: var(--accent-soft); color: var(--accent-dark); font-weight: 600; margin-bottom: 0.35rem; }
+.cat-tag { font-weight: 600; }
+
+/* Image upload fields */
+.field { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.9rem; color: var(--ink-2); font-weight: 500; }
+.field-label { font-size: 0.9rem; color: var(--ink-2); font-weight: 500; }
+.upload-row { display: flex; gap: 0.5rem; align-items: center; }
+.upload-row input[type="text"] { flex: 1; min-width: 0; }
+.upload-btn, .form label.upload-btn { white-space: nowrap; cursor: pointer; display: inline-flex; flex-direction: row; align-items: center; gap: 0.2rem; margin: 0; font-weight: 500; }
+.editor-tools { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; }
+.upload-preview { max-width: 100%; max-height: 180px; border-radius: 10px; border: 1px solid var(--line); object-fit: cover; margin-top: 0.2rem; }
+img[hidden] { display: none !important; }
+
 /* Responsive */
 @media (max-width: 860px) {
   .detail-grid { grid-template-columns: 1fr; gap: 1.2rem; }

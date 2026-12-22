@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import type { D1Database } from '@cloudflare/workers-types'
-import type { AppEnv, ApiKey, CodeBatch, Post, Product, RedeemCode, User } from '../lib/core'
+import type { AppEnv, ApiKey, Category, CodeBatch, Post, Product, RedeemCode, User } from '../lib/core'
 import {
   DEFAULT_SETTINGS,
   fmtDate,
@@ -28,6 +28,7 @@ import { recomputeCardStock } from '../lib/shop'
 const ADMIN_TABS: Array<{ key: string; label: string; href: string }> = [
   { key: 'dashboard', label: '概览', href: '/admin' },
   { key: 'posts', label: '文章', href: '/admin/posts' },
+  { key: 'categories', label: '分类', href: '/admin/categories' },
   { key: 'products', label: '商品', href: '/admin/products' },
   { key: 'codes', label: '兑换码', href: '/admin/codes' },
   { key: 'orders', label: '订单', href: '/admin/orders' },
@@ -46,8 +47,8 @@ function AdminNav({ tab }: { tab: string }) {
   )
 }
 
-async function uniqueSlug(db: D1Database, table: 'posts' | 'products', desired: string, excludeId?: number): Promise<string> {
-  let base = slugClean(desired) || genSlug(table === 'posts' ? 'post' : 'product')
+async function uniqueSlug(db: D1Database, table: 'posts' | 'products' | 'categories', desired: string, excludeId?: number): Promise<string> {
+  let base = slugClean(desired) || genSlug(table === 'posts' ? 'post' : table === 'products' ? 'product' : 'category')
   let candidate = base
   for (let i = 0; i < 30; i++) {
     const row = excludeId
@@ -78,6 +79,48 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   }
   app.use('/admin', guard)
   app.use('/admin/*', guard)
+
+  // ---------- Image upload (Cloudflare R2) ----------
+  app.post('/admin/upload', async (c) => {
+    if (!originOk(c)) return c.json({ ok: false, error: 'Forbidden' }, 403)
+    const bucket = c.env.IMAGES
+    if (!bucket) {
+      return c.json({ ok: false, error: '图片存储未启用：请先在 Cloudflare 控制台启用 R2 并绑定 IMAGES 存储桶' }, 503)
+    }
+    let form: FormData
+    try {
+      form = await c.req.formData()
+    } catch {
+      return c.json({ ok: false, error: '上传数据格式不正确' }, 400)
+    }
+    const entry = form.get('file')
+    const blob = entry && typeof entry !== 'string' && typeof (entry as any).arrayBuffer === 'function' ? (entry as unknown as { size: number; type: string; arrayBuffer: () => Promise<ArrayBuffer> }) : null
+    if (!blob) return c.json({ ok: false, error: '请选择图片文件' }, 400)
+    if (!blob.size) return c.json({ ok: false, error: '文件为空' }, 400)
+    if (blob.size > 5 * 1024 * 1024) return c.json({ ok: false, error: '图片不能超过 5MB' }, 400)
+    const MIME_EXT: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/avif': 'avif',
+    }
+    const mime = (blob.type || '').toLowerCase()
+    const ext = MIME_EXT[mime]
+    if (!ext) return c.json({ ok: false, error: '只支持 JPG / PNG / WebP / GIF / AVIF 图片' }, 400)
+    const d = new Date()
+    const yyyy = d.getUTCFullYear()
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
+    const key = `img/${yyyy}/${mm}/${randomString('abcdefghijklmnopqrstuvwxyz0123456789', 20)}.${ext}`
+    try {
+      await bucket.put(key, await blob.arrayBuffer(), {
+        httpMetadata: { contentType: mime, cacheControl: 'public, max-age=31536000, immutable' },
+      })
+    } catch (e) {
+      return c.json({ ok: false, error: `上传到 R2 失败：${e instanceof Error ? e.message : String(e)}` }, 500)
+    }
+    return c.json({ ok: true, url: `/img/${key}`, key, size: blob.size, type: mime })
+  })
 
   // ---------- Dashboard ----------
   app.get('/admin', async (c) => {
@@ -149,12 +192,22 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const statusFilter = c.req.query('status') === 'published' || c.req.query('status') === 'draft' ? (c.req.query('status') as string) : ''
     const q = (c.req.query('q') || '').trim()
+    const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
+    const categoryList = cats ?? []
+    const catSlug = (c.req.query('category') || '').trim()
+    const activeCat = catSlug ? categoryList.find((x) => x.slug === catSlug) || null : null
     const where: string[] = ['1 = 1']
-    const binds: string[] = []
-    if (statusFilter) { where.push('status = ?'); binds.push(statusFilter) }
-    if (q) { where.push('(title LIKE ? OR slug LIKE ? OR tags LIKE ?)'); binds.push(`%${q}%`, `%${q}%`, `%${q}%`) }
+    const binds: Array<string | number> = []
+    if (statusFilter) { where.push('p.status = ?'); binds.push(statusFilter) }
+    if (activeCat) { where.push('p.category_id = ?'); binds.push(activeCat.id) }
+    if (q) { where.push('(p.title LIKE ? OR p.slug LIKE ? OR p.tags LIKE ? OR c.name LIKE ?)'); binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`) }
     const { results: posts } = await db
-      .prepare(`SELECT * FROM posts WHERE ${where.join(' AND ')} ORDER BY pinned DESC, id DESC LIMIT 200`)
+      .prepare(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY p.pinned DESC, p.id DESC LIMIT 200`,
+      )
       .bind(...binds)
       .all<Post>()
     const counts = { all: 0, published: 0, draft: 0 }
@@ -167,12 +220,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const tabHref = (st: string) => {
       const params = new URLSearchParams()
       if (st) params.set('status', st)
+      if (catSlug) params.set('category', catSlug)
       if (q) params.set('q', q)
       const qs = params.toString()
       return `/admin/posts${qs ? `?${qs}` : ''}`
     }
     const here = new URLSearchParams()
     if (statusFilter) here.set('status', statusFilter)
+    if (catSlug) here.set('category', catSlug)
     if (q) here.set('q', q)
     const back = `/admin/posts${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
@@ -193,14 +248,25 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           </div>
           <form method="get" action="/admin/posts" class="search-form">
             {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
-            <input type="text" name="q" value={q} placeholder="搜索标题 / slug / 标签" />
-            <button class="btn btn-sm ghost" type="submit">搜索</button>
+            <select name="category" aria-label="按分类筛选">
+              <option value="">全部分类</option>
+              {categoryList.map((ct) => (
+                <option value={ct.slug} selected={ct.slug === catSlug}>{ct.name}</option>
+              ))}
+            </select>
+            <input type="text" name="q" value={q} placeholder="搜索标题 / slug / 标签 / 分类" />
+            <button class="btn btn-sm ghost" type="submit">筛选</button>
           </form>
         </div>
-        {posts.length === 0 ? <p class="empty">{q || statusFilter ? '没有符合条件的文章。' : '还没有文章。'}</p> : (
+        {activeCat ? (
+          <p class="muted small">
+            当前分类：<strong>{activeCat.name}</strong> · <a href={`/admin/posts${statusFilter ? `?status=${statusFilter}` : ''}`}>清除分类筛选</a>
+          </p>
+        ) : null}
+        {posts.length === 0 ? <p class="empty">{q || statusFilter || activeCat ? '没有符合条件的文章。' : '还没有文章。'}</p> : (
           <div class="table-wrap">
             <table class="table">
-              <thead><tr><th>标题</th><th>状态</th><th>标签</th><th>阅读</th><th>发布时间</th><th>操作</th></tr></thead>
+              <thead><tr><th>标题</th><th>分类</th><th>状态</th><th>标签</th><th>阅读</th><th>发布时间</th><th>操作</th></tr></thead>
               <tbody>
                 {posts.map((p) => (
                   <tr>
@@ -209,6 +275,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                       <a href={`/blog/${encodeURIComponent(p.slug)}`} target="_blank">{p.title}</a>
                       <div class="muted small">/{p.slug}</div>
                     </td>
+                    <td>{p.category_name ? <a class="tag" href={`/admin/posts?category=${encodeURIComponent(p.category_slug || '')}`}>{p.category_name}</a> : <span class="muted">未分类</span>}</td>
                     <td><span class={`badge ${p.status === 'published' ? 'ok' : ''}`}>{p.status === 'published' ? '已发布' : '草稿'}</span></td>
                     <td>{p.tags}</td>
                     <td>{p.views}</td>
@@ -240,8 +307,10 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   })
 
   app.get('/admin/posts/new', async (c) => {
-    const settings = await getSettings(c.env.DB)
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} />)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} categories={cats ?? []} />)
   })
 
   app.get('/admin/posts/:id/edit', async (c) => {
@@ -249,7 +318,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const post = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(toInt(c.req.param('id'))).first<Post>()
     if (!post) return c.notFound()
     const settings = await getSettings(db)
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} />)
+    const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} categories={cats ?? []} />)
   })
 
   app.post('/admin/posts/save', async (c) => {
@@ -265,6 +335,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const excerpt = str(form.excerpt).trim() || truncate(plainText(content), 120)
     const cover = str(form.cover).trim()
     const pinned = str(form.pinned) === '1' ? 1 : 0
+    const catRaw = toInt(form.category_id)
+    const catRow = catRaw > 0 ? await db.prepare('SELECT id FROM categories WHERE id = ?').bind(catRaw).first<{ id: number }>() : null
+    const categoryId = catRow ? catRow.id : null
     const now = nowIso()
     const slugInput = str(form.slug).trim() || title
     if (id) {
@@ -273,15 +346,15 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       const slug = await uniqueSlug(db, 'posts', slugInput || existing.slug, id)
       const publishedAt = status === 'published' ? existing.published_at || now : existing.published_at
       await db
-        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, pinned = ?, published_at = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, excerpt, content, cover, tags, status, pinned, publishedAt, now, id)
+        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, pinned = ?, category_id = ?, published_at = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, excerpt, content, cover, tags, status, pinned, categoryId, publishedAt, now, id)
         .run()
       return c.redirect(withMsg('/admin/posts', 'ok', '文章已更新'))
     }
     const slug = await uniqueSlug(db, 'posts', slugInput || genSlug('post'))
     await db
-      .prepare('INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(slug, title, excerpt, content, cover, tags, status, pinned, status === 'published' ? now : null, now, now)
+      .prepare('INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, category_id, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(slug, title, excerpt, content, cover, tags, status, pinned, categoryId, status === 'published' ? now : null, now, now)
       .run()
     return c.redirect(withMsg('/admin/posts', 'ok', '文章已创建'))
   })
@@ -317,6 +390,113 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const publishedAt = next === 'published' ? post.published_at || now : post.published_at
     await db.prepare('UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ?').bind(next, publishedAt, now, id).run()
     return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', next === 'published' ? '文章已发布' : '文章已转为草稿'))
+  })
+
+  // ---------- Categories ----------
+  app.get('/admin/categories', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const { results: cats } = await db
+      .prepare(
+        `SELECT c.*,
+           (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id) AS total,
+           (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.status = 'published') AS published
+         FROM categories c ORDER BY c.sort DESC, c.id ASC`,
+      )
+      .all<Category & { total: number; published: number }>()
+    return c.html(
+      <Layout title="分类管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+        <div class="page-head row-between">
+          <div>
+            <h1>分类管理</h1>
+            <p class="muted">给文章归类，前台博客页会显示分类筛选。删除分类不会删除文章，只会让文章变为「未分类」。</p>
+          </div>
+          <a class="btn" href="/admin/categories/new">新建分类</a>
+        </div>
+        <AdminNav tab="categories" />
+        {cats.length === 0 ? <p class="empty">还没有分类。新建一个，例如「AI 实战」「工具折腾」「思考随笔」。</p> : (
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>分类名称</th><th>别名</th><th>描述</th><th>排序</th><th>文章数</th><th>操作</th></tr></thead>
+              <tbody>
+                {cats.map((ct) => (
+                  <tr>
+                    <td><strong>{ct.name}</strong></td>
+                    <td><code>{ct.slug}</code></td>
+                    <td>{ct.description || <span class="muted">—</span>}</td>
+                    <td>{ct.sort}</td>
+                    <td>{ct.published} 已发布 / {ct.total} 篇</td>
+                    <td class="actions">
+                      <a class="btn btn-sm ghost" href={`/admin/categories/${ct.id}/edit`}>编辑</a>
+                      <a class="btn btn-sm ghost" href={`/blog?category=${encodeURIComponent(ct.slug)}`} target="_blank">前台</a>
+                      <form method="post" action={`/admin/categories/${ct.id}/delete`} class="inline-form" data-confirm="确定删除该分类？该分类下的文章会变为未分类，文章本身不会删除。">
+                        <button class="btn btn-sm danger" type="submit">删除</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Layout>,
+    )
+  })
+
+  app.get('/admin/categories/new', async (c) => {
+    const settings = await getSettings(c.env.DB)
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={null} />)
+  })
+
+  app.get('/admin/categories/:id/edit', async (c) => {
+    const db = c.env.DB
+    const category = await db.prepare('SELECT * FROM categories WHERE id = ?').bind(toInt(c.req.param('id'))).first<Category>()
+    if (!category) return c.notFound()
+    const settings = await getSettings(db)
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={category} />)
+  })
+
+  app.post('/admin/categories/save', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const id = toInt(form.id)
+    const name = str(form.name).trim().slice(0, 40)
+    if (!name) return c.redirect(withMsg(id ? `/admin/categories/${id}/edit` : '/admin/categories/new', 'err', '分类名称不能为空'))
+    const slugInput = str(form.slug).trim() || name
+    const description = str(form.description).trim().slice(0, 200)
+    const sort = toInt(form.sort, 0)
+    const now = nowIso()
+    if (id) {
+      const existing = await db.prepare('SELECT * FROM categories WHERE id = ?').bind(id).first<Category>()
+      if (!existing) return c.notFound()
+      const slug = await uniqueSlug(db, 'categories', slugInput || existing.slug, id)
+      await db
+        .prepare('UPDATE categories SET name = ?, slug = ?, description = ?, sort = ?, updated_at = ? WHERE id = ?')
+        .bind(name, slug, description, sort, now, id)
+        .run()
+      return c.redirect(withMsg('/admin/categories', 'ok', '分类已更新'))
+    }
+    const slug = await uniqueSlug(db, 'categories', slugInput || genSlug('category'))
+    await db
+      .prepare('INSERT INTO categories (name, slug, description, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(name, slug, description, sort, now, now)
+      .run()
+    return c.redirect(withMsg('/admin/categories', 'ok', '分类已创建'))
+  })
+
+  app.post('/admin/categories/:id/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const category = await db.prepare('SELECT id FROM categories WHERE id = ?').bind(id).first<{ id: number }>()
+    if (!category) return c.notFound()
+    await db.batch([
+      db.prepare('UPDATE posts SET category_id = NULL, updated_at = ? WHERE category_id = ?').bind(nowIso(), id),
+      db.prepare('DELETE FROM categories WHERE id = ?').bind(id),
+    ])
+    return c.redirect(withMsg('/admin/categories', 'ok', '分类已删除，原文章已转为未分类'))
   })
 
   // ---------- Products ----------
@@ -1054,7 +1234,27 @@ const SETTING_GROUPS: SettingGroup[] = [
 ]
 
 // ---------- Admin form pages ----------
-function PostFormPage({ settings, user, post }: { settings: Record<string, string>; user: User | null; post: Post | null }) {
+function CategoryFormPage({ settings, user, category }: { settings: Record<string, string>; user: User | null; category: Category | null }) {
+  const isEdit = !!category
+  return (
+    <Layout title={isEdit ? '编辑分类' : '新建分类'} settings={settings} user={user} active="admin">
+      <a class="back" href="/admin/categories">← 返回分类管理</a>
+      <div class="page-head"><h1>{isEdit ? '编辑分类' : '新建分类'}</h1></div>
+      <form method="post" action="/admin/categories/save" class="form card">
+        {isEdit ? <input type="hidden" name="id" value={category!.id} /> : null}
+        <div class="grid-2">
+          <label>分类名称<input type="text" name="name" required value={category?.name || ''} placeholder="例如：AI 实战" maxlength={40} /></label>
+          <label>别名（URL，留空自动生成）<input type="text" name="slug" value={category?.slug || ''} placeholder="ai-practice" /></label>
+        </div>
+        <label>分类描述（可选）<textarea name="description" rows={2} maxlength={200}>{category?.description || ''}</textarea></label>
+        <label>排序（越大越靠前）<input type="number" name="sort" value={category?.sort ?? 0} /></label>
+        <button class="btn" type="submit">保存</button>
+      </form>
+    </Layout>
+  )
+}
+
+function PostFormPage({ settings, user, post, categories }: { settings: Record<string, string>; user: User | null; post: Post | null; categories: Category[] }) {
   const isEdit = !!post
   return (
     <Layout title={isEdit ? '编辑文章' : '写文章'} settings={settings} user={user} active="admin">
@@ -1065,11 +1265,35 @@ function PostFormPage({ settings, user, post }: { settings: Record<string, strin
         <label>标题<input type="text" name="title" required value={post?.title || ''} maxlength={120} /></label>
         <div class="grid-2">
           <label>Slug（URL，留空自动生成）<input type="text" name="slug" value={post?.slug || ''} placeholder="my-first-post" /></label>
-          <label>标签（逗号分隔）<input type="text" name="tags" value={post?.tags || ''} placeholder="AI, 教程" /></label>
+          <label>文章分类
+            <select name="category_id">
+              <option value="0" selected={!post?.category_id}>未分类</option>
+              {categories.map((ct) => (
+                <option value={ct.id} selected={post?.category_id === ct.id}>{ct.name}</option>
+              ))}
+            </select>
+            {categories.length === 0 ? <span class="hint">暂无分类，可到 <a href="/admin/categories">分类管理</a> 新建。</span> : null}
+          </label>
         </div>
-        <label>封面图 URL（可选）<input type="url" name="cover" value={post?.cover || ''} placeholder="https://..." /></label>
+        <label>标签（逗号分隔）<input type="text" name="tags" value={post?.tags || ''} placeholder="AI, 教程" /></label>
+        <div class="field">
+          <span class="field-label">封面图（可选）</span>
+          <div class="upload-row">
+            <input type="text" id="post-cover" name="cover" value={post?.cover || ''} placeholder="https://... 或点击右侧上传图片" />
+            <label class="btn btn-sm ghost upload-btn">上传图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-upload-target="post-cover" hidden /></label>
+          </div>
+          <img id="post-cover-preview" class="upload-preview" src={post?.cover || ''} alt="封面预览" hidden={!post?.cover} />
+          <span class="hint">图片上传到 Cloudflare R2（单张 ≤ 5MB），也可以直接填外部图片链接</span>
+        </div>
         <label>摘要（留空自动从正文提取）<textarea name="excerpt" rows={2}>{post?.excerpt || ''}</textarea></label>
-        <label>正文（Markdown）<textarea name="content" rows={18} required placeholder="# 标题&#10;&#10;正文内容...">{post?.content || ''}</textarea></label>
+        <div class="field">
+          <div class="editor-tools">
+            <span class="field-label">正文（Markdown）</span>
+            <label class="btn btn-sm ghost upload-btn">插入图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-insert-into="post-content" hidden /></label>
+          </div>
+          <textarea id="post-content" name="content" rows={18} required placeholder="# 标题&#10;&#10;正文内容...">{post?.content || ''}</textarea>
+          <span class="hint">点「插入图片」上传到 R2 并自动写入 Markdown 图片语法（光标位置）</span>
+        </div>
         <label>状态
           <select name="status">
             <option value="draft" selected={post?.status !== 'published'}>草稿</option>
@@ -1098,7 +1322,15 @@ function ProductFormPage({ settings, user, product }: { settings: Record<string,
           <label>所需积分<input type="number" name="price_points" required min="1" value={product?.price_points || 100} /></label>
         </div>
         <label>一句话卖点<input type="text" name="summary" value={product?.summary || ''} maxlength={200} /></label>
-        <label>封面图 URL（可选）<input type="url" name="cover" value={product?.cover || ''} /></label>
+        <div class="field">
+          <span class="field-label">封面图（可选）</span>
+          <div class="upload-row">
+            <input type="text" id="product-cover" name="cover" value={product?.cover || ''} placeholder="https://... 或点击右侧上传图片" />
+            <label class="btn btn-sm ghost upload-btn">上传图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-upload-target="product-cover" hidden /></label>
+          </div>
+          <img id="product-cover-preview" class="upload-preview" src={product?.cover || ''} alt="封面预览" hidden={!product?.cover} />
+          <span class="hint">图片上传到 Cloudflare R2（单张 ≤ 5MB），也可以直接填外部图片链接</span>
+        </div>
         <label>商品详情（Markdown）<textarea name="description" rows={8}>{product?.description || ''}</textarea></label>
         <div class="grid-2">
           <label>交付方式
@@ -1179,7 +1411,7 @@ function KeysPage({ settings, user, keys, newKey }: { settings: Record<string, s
       </section>
       <section class="section card">
         <h2>MCP 工具一览</h2>
-        <p class="muted small">工具：<code>list_posts</code> / <code>get_post</code> / <code>create_post</code> / <code>update_post</code> / <code>delete_post</code> / <code>list_products</code> / <code>create_product</code> / <code>update_product</code> / <code>add_product_cards</code> / <code>list_orders</code> / <code>list_redeem_batches</code> / <code>generate_redeem_codes</code> / <code>get_stats</code></p>
+        <p class="muted small">工具：<code>list_posts</code> / <code>get_post</code> / <code>create_post</code> / <code>update_post</code> / <code>delete_post</code> / <code>list_categories</code> / <code>create_category</code> / <code>list_products</code> / <code>create_product</code> / <code>update_product</code> / <code>add_product_cards</code> / <code>list_orders</code> / <code>list_redeem_batches</code> / <code>generate_redeem_codes</code> / <code>get_stats</code></p>
       </section>
     </Layout>
   )

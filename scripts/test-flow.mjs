@@ -13,7 +13,7 @@ function client(base) {
   let cookie = ''
   return {
     get cookie() { return cookie },
-    async req(path, { method = 'GET', form, json, headers = {}, bearer } = {}) {
+    async req(path, { method = 'GET', form, json, body: rawBody, headers = {}, bearer } = {}) {
       const h = { ...headers }
       if (cookie) h.cookie = cookie
       if (bearer) h.authorization = `Bearer ${bearer}`
@@ -24,6 +24,8 @@ function client(base) {
       } else if (json !== undefined) {
         h['content-type'] = 'application/json'
         body = JSON.stringify(json)
+      } else if (rawBody !== undefined) {
+        body = rawBody
       }
       const res = await fetch(base + path, { method, headers: h, body, redirect: 'manual' })
       const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : []
@@ -282,6 +284,92 @@ try {
   r = await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'hacker', accent_preset: 'blue' } })
   check(db.prepare("SELECT value FROM settings WHERE key='theme_mode'").get().value === 'dark', '非法主题值被忽略（不覆盖原值）')
   await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'light', accent_preset: 'orange', layout_width: 'standard', logo_mark: '逆', hero_badge: '逆行者AI · 博客 + 积分商城', site_url: '' } })
+
+  // 12e. 文章分类：后台 CRUD / 文章归类 / 前台筛选 / MCP
+  r = await admin.req('/admin/categories/save', { method: 'POST', form: { name: 'AI 实战', slug: 'ai-practice', description: 'AI 工具实战记录', sort: '10' } })
+  check(r.status === 302 && r.location.includes('ok='), '后台创建文章分类成功')
+  const catAi = db.prepare("SELECT * FROM categories WHERE slug='ai-practice'").get()
+  check(catAi && catAi.name === 'AI 实战' && catAi.sort === 10, '分类字段落库正确')
+  r = await admin.req('/admin/categories/save', { method: 'POST', form: { name: 'AI 实战', slug: 'ai-practice' } })
+  const catDup = db.prepare("SELECT slug FROM categories WHERE name='AI 实战'").all()
+  check(catDup.length === 2 && catDup.some((x) => x.slug === 'ai-practice-2'), '分类 slug 重复自动追加后缀')
+  r = await admin.req('/admin/categories')
+  check(r.status === 200 && r.text.includes('分类管理') && r.text.includes('AI 实战'), '分类管理页展示分类')
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '分类测试文章', content: '## 分类正文\n\n内容在这里。', tags: 'AI', status: 'published', category_id: String(catAi.id), slug: 'cat-post' } })
+  check(r.status === 302 && db.prepare("SELECT category_id FROM posts WHERE slug='cat-post'").get().category_id === catAi.id, '保存文章时可选择分类')
+  r = await anon.req('/blog')
+  check(r.text.includes('AI 实战') && r.text.includes('cat-chip'), '博客列表展示分类筛选条')
+  r = await anon.req('/blog?category=ai-practice')
+  check(r.status === 200 && r.text.includes('分类测试文章') && !r.text.includes('草稿文章') && r.text.includes('cat-chip active'), '博客按分类筛选生效')
+  r = await anon.req('/blog/cat-post')
+  check(r.text.includes('tag cat-tag') && r.text.includes('/blog?category=ai-practice'), '文章详情展示分类并可跳转分类')
+  r = await admin.req('/admin/posts?category=ai-practice')
+  check(r.status === 200 && r.text.includes('分类测试文章') && !r.text.includes('草稿文章') && r.text.includes('当前分类'), '后台文章管理按分类筛选生效')
+  r = await admin.req(`/admin/posts/${catAi.id * 0 + db.prepare("SELECT id FROM posts WHERE slug='cat-post'").get().id}/edit`)
+  check(r.status === 200 && r.text.includes('文章分类') && r.text.includes('option value="' + catAi.id + '" selected'), '文章编辑页回显已选分类')
+  r = await admin.req('/admin/categories/save', { method: 'POST', form: { id: String(catAi.id), name: 'AI 实战精选', slug: 'ai-practice', description: '更新后的描述', sort: '12' } })
+  check(r.status === 302 && db.prepare('SELECT name, description FROM categories WHERE id=?').get(catAi.id).name === 'AI 实战精选', '后台编辑分类成功')
+  r = await admin.req('/admin/posts?q=' + encodeURIComponent('精选'))
+  check(r.text.includes('分类测试文章'), '后台文章搜索可命中分类名称')
+  r = await admin.req('/admin/categories/save', { method: 'POST', form: { name: '临时分类', slug: 'temp-cat' } })
+  const tempCat = db.prepare("SELECT id FROM categories WHERE slug='temp-cat'").get()
+  db.prepare("UPDATE posts SET category_id=? WHERE slug='cat-post'").run(tempCat.id)
+  r = await admin.req(`/admin/categories/${tempCat.id}/delete`, { method: 'POST' })
+  const afterDel = db.prepare("SELECT category_id FROM posts WHERE slug='cat-post'").get()
+  check(r.status === 302 && !db.prepare('SELECT id FROM categories WHERE id=?').get(tempCat.id) && afterDel && afterDel.category_id === null, '删除分类后文章保留并变为未分类')
+  db.prepare("UPDATE posts SET category_id=? WHERE slug='cat-post'").run(catAi.id)
+
+  // 12f. R2 图片上传（本地 mock R2）
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+  const fd = new FormData()
+  fd.append('file', new Blob([pngBytes], { type: 'image/png' }), 'cover.png')
+  r = await admin.req('/admin/upload', { method: 'POST', body: fd })
+  const up = JSON.parse(r.text)
+  check(r.status === 200 && up.ok && /^\/img\/img\/\d{4}\/\d{2}\/[a-z0-9]{20}\.png$/.test(up.url), '后台可上传图片到 R2 并返回 /img/ 地址')
+  check(s.r2 && s.r2.store && s.r2.store.has(up.key), '上传的图片已写入 R2 存储')
+  r = await anon.req(up.url)
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('image/png') && (r.headers.get('cache-control') || '').includes('immutable'), '上传后的图片可公开访问并带长缓存')
+  const badFd = new FormData()
+  badFd.append('file', new Blob(['hello'], { type: 'text/plain' }), 'a.txt')
+  r = await admin.req('/admin/upload', { method: 'POST', body: badFd })
+  check(r.status === 400 && JSON.parse(r.text).ok === false, '非图片文件上传被拒绝')
+  const emptyFd = new FormData()
+  r = await admin.req('/admin/upload', { method: 'POST', body: emptyFd })
+  check(r.status === 400 && JSON.parse(r.text).ok === false, '空上传被拒绝')
+  r = await anon.req('/img/img/../secret.png')
+  check(r.status === 404, '路径穿越访问 R2 被拒绝')
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '带上传封面的文章', content: '封面测试', status: 'published', cover: up.url } })
+  check(db.prepare("SELECT cover FROM posts WHERE title='带上传封面的文章'").get().cover === up.url, '文章封面可保存上传后的 /img 地址')
+  r = await admin.req('/admin/posts/new')
+  check(r.text.includes('data-upload-target="post-cover"') && r.text.includes('data-insert-into="post-content"'), '发文页包含封面上传与正文插图控件')
+  r = await admin.req('/admin/products/new')
+  check(r.text.includes('data-upload-target="product-cover"'), '商品页包含封面上传控件')
+  r = await admin.req('/admin/products/save', { method: 'POST', form: { title: '带封面的商品', price_points: '10', delivery_type: 'text', status: 'active', cover: up.url } })
+  check(db.prepare("SELECT cover FROM products WHERE title='带封面的商品'").get().cover === up.url, '商品封面可保存上传后的 /img 地址')
+
+  // 12g. MCP 分类工具（新生成一个密钥，前面的已吊销）
+  r = await admin.req('/admin/keys', { method: 'POST', form: { name: '分类测试密钥' } })
+  const key2 = (r.text.match(/nxz_[A-Za-z0-9]{40}/) || [])[0]
+  const callTool2 = async (id, name, args) => {
+    const res = await mcp.req('/mcp', { method: 'POST', json: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }, bearer: key2 })
+    return JSON.parse(res.text)
+  }
+  out = await callTool2(20, 'create_category', { name: 'MCP 新分类', description: '由 MCP 创建' })
+  check(!out.result.isError && JSON.parse(out.result.content[0].text).slug === 'mcp', 'MCP create_category 自动生成 slug')
+  out = await callTool2(21, 'create_category', { name: 'MCP 新分类' })
+  check(!out.result.isError && JSON.parse(out.result.content[0].text).existed === true, 'MCP 重复创建分类返回已有记录')
+  out = await callTool2(22, 'list_categories', {})
+  check(!out.result.isError && JSON.parse(out.result.content[0].text).some((x) => x.slug === 'ai-practice'), 'MCP list_categories 返回分类列表')
+  out = await callTool2(23, 'create_post', { title: 'MCP 分类文章', content: '带分类发布', category: 'AI 实战精选' })
+  const mcpCatPost = db.prepare("SELECT * FROM posts WHERE title='MCP 分类文章'").get()
+  check(!out.result.isError && mcpCatPost && mcpCatPost.category_id === catAi.id, 'MCP create_post 按分类名称归档')
+  out = await callTool2(24, 'update_post', { id: mcpCatPost.id, category: 'MCP 自动新分类' })
+  const mcpAutoCat = db.prepare("SELECT id FROM categories WHERE name='MCP 自动新分类'").get()
+  check(!out.result.isError && mcpAutoCat && db.prepare('SELECT category_id FROM posts WHERE id=?').get(mcpCatPost.id).category_id === mcpAutoCat.id, 'MCP update_post 遇到不存在的分类自动创建')
+  out = await callTool2(25, 'list_posts', { category: 'ai-practice' })
+  check(!out.result.isError && out.result.content[0].text.includes('分类测试文章') && !out.result.content[0].text.includes('MCP 分类文章'), 'MCP list_posts 按分类筛选')
+  out = await callTool2(26, 'get_post', { id: mcpCatPost.id })
+  check(!out.result.isError && JSON.parse(out.result.content[0].text).category_name === 'MCP 自动新分类', 'MCP get_post 返回分类信息')
 
   // 13. Logout
   r = await user.req('/logout', { method: 'POST' })

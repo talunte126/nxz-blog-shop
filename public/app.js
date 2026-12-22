@@ -53,6 +53,59 @@ document.addEventListener('submit', function (e) {
   }
 });
 
+// Image upload to R2 (admin forms): cover fields + insert into Markdown editors.
+(function () {
+  async function uploadImage(file) {
+    var fd = new FormData();
+    fd.append('file', file);
+    var res = await fetch('/admin/upload', { method: 'POST', body: fd });
+    var data = null;
+    try { data = await res.json(); } catch (err) {}
+    if (!res.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || '上传失败（HTTP ' + res.status + '）');
+    }
+    return data.url;
+  }
+
+  document.addEventListener('change', async function (e) {
+    var input = e.target;
+    if (!input || !input.matches || !input.matches('input[type="file"][data-upload-target], input[type="file"][data-insert-into]')) return;
+    var file = input.files && input.files[0];
+    if (!file) return;
+    var label = input.closest('label');
+    var oldText = label ? label.childNodes[0].nodeValue : '';
+    if (label) { label.style.opacity = '0.6'; label.childNodes[0].nodeValue = '上传中…'; }
+    try {
+      var url = await uploadImage(file);
+      var targetId = input.getAttribute('data-upload-target');
+      if (targetId) {
+        var field = document.getElementById(targetId);
+        if (field) field.value = url;
+        var preview = document.getElementById(targetId + '-preview');
+        if (preview) { preview.src = url; preview.hidden = false; }
+      }
+      var insertId = input.getAttribute('data-insert-into');
+      if (insertId) {
+        var ta = document.getElementById(insertId);
+        if (ta) {
+          var alt = (file.name || '图片').replace(/\.[^.]+$/, '') || '图片';
+          var snippet = '![' + alt + '](' + url + ')\n';
+          var start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
+          var end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length;
+          ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+          ta.focus();
+          ta.selectionStart = ta.selectionEnd = start + snippet.length;
+        }
+      }
+    } catch (err) {
+      window.alert((err && err.message) || '上传失败');
+    } finally {
+      if (label) { label.style.opacity = ''; label.childNodes[0].nodeValue = oldText; }
+      input.value = '';
+    }
+  });
+})();
+
 function fallbackCopy(text, cb) {
   var ta = document.createElement('textarea');
   ta.value = text;

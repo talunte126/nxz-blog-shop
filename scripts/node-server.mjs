@@ -53,6 +53,38 @@ class D1Statement {
   }
 }
 
+export class R2Shim {
+  constructor() {
+    this.store = new Map()
+  }
+  async put(key, value, options = {}) {
+    const buf = value instanceof ArrayBuffer ? Buffer.from(value) : Buffer.from(value)
+    const meta = options.httpMetadata || {}
+    this.store.set(key, { body: buf, contentType: meta.contentType || 'application/octet-stream', cacheControl: meta.cacheControl || '' })
+    return { key }
+  }
+  async get(key) {
+    const item = this.store.get(key)
+    if (!item) return null
+    return {
+      key,
+      body: item.body,
+      etag: '"' + Buffer.from(key).toString('base64').slice(0, 12) + '"',
+      httpEtag: '"' + Buffer.from(key).toString('base64').slice(0, 12) + '"',
+      writeHttpMetadata(headers) {
+        headers.set('content-type', item.contentType)
+        if (item.cacheControl) headers.set('cache-control', item.cacheControl)
+      },
+    }
+  }
+  async delete(key) {
+    this.store.delete(key)
+  }
+  async list() {
+    return { objects: [...this.store.keys()].map((k) => ({ key: k })) }
+  }
+}
+
 export class D1Shim {
   constructor(sqlitePath = ':memory:') {
     this.db = new DatabaseSync(sqlitePath)
@@ -110,8 +142,10 @@ export async function startServer({ port = 8787, dbFile = ':memory:', env = {} }
   const app = await bundleApp()
   const d1 = new D1Shim(dbFile)
   if (dbFile === ':memory:' || !process.env.SKIP_MIGRATE) d1.migrate()
+  const r2 = new R2Shim()
   const workerEnv = {
     DB: d1,
+    IMAGES: r2,
     ASSETS: { fetch: async () => new Response('Not Found', { status: 404 }) },
     SETUP_KEY: 'test-setup-key-local',
     SITE_URL: `http://127.0.0.1:${port}`,
@@ -150,6 +184,7 @@ export async function startServer({ port = 8787, dbFile = ':memory:', env = {} }
   return {
     server,
     d1,
+    r2,
     port: actualPort,
     base: `http://127.0.0.1:${actualPort}`,
     close: () => new Promise((resolve) => server.close(() => { d1.close(); resolve() })),

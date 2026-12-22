@@ -25,11 +25,12 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
   },
   {
     name: 'list_posts',
-    description: '列出博客文章（默认按最新排序）。',
+    description: '列出博客文章（默认按最新排序），可按分类（名称或 slug）与状态筛选。',
     inputSchema: {
       type: 'object',
       properties: {
         status: { type: 'string', enum: ['draft', 'published', 'all'], description: '默认 all' },
+        category: { type: 'string', description: '可选：分类名称或 slug' },
         limit: { type: 'integer', description: '默认 20，最大 100' },
       },
     },
@@ -54,6 +55,7 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         slug: { type: 'string', description: '可选，留空按标题/随机生成' },
         excerpt: { type: 'string', description: '可选摘要，留空自动取正文前 120 字' },
         tags: { type: 'array', items: { type: 'string' }, description: '标签数组或逗号分隔字符串' },
+        category: { type: 'string', description: '文章分类名称或 slug；分类不存在会自动创建' },
         cover: { type: 'string', description: '封面图 URL' },
         status: { type: 'string', enum: ['published', 'draft'], description: '默认 published' },
       },
@@ -72,6 +74,7 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         slug: { type: 'string' },
         excerpt: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
+        category: { type: 'string', description: '文章分类名称或 slug；传空字符串表示改为未分类' },
         cover: { type: 'string' },
         status: { type: 'string', enum: ['published', 'draft'] },
       },
@@ -81,6 +84,25 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
     name: 'delete_post',
     description: '删除一篇文章（按 id）。',
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'integer' } } },
+  },
+  {
+    name: 'list_categories',
+    description: '列出文章分类（含已发布文章数量）。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'create_category',
+    description: '新建文章分类；同名或同 slug 已存在时直接返回已有分类。',
+    inputSchema: {
+      type: 'object',
+      required: ['name'],
+      properties: {
+        name: { type: 'string' },
+        slug: { type: 'string', description: '可选，留空自动生成' },
+        description: { type: 'string' },
+        sort: { type: 'integer', description: '排序，越大越靠前' },
+      },
+    },
   },
   {
     name: 'list_products',
@@ -181,8 +203,8 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
   },
 ]
 
-async function uniqueSlug(db: D1Database, table: 'posts' | 'products', desired: string, excludeId?: number): Promise<string> {
-  const base = slugClean(desired) || genSlug(table === 'posts' ? 'post' : 'product')
+async function uniqueSlug(db: D1Database, table: 'posts' | 'products' | 'categories', desired: string, excludeId?: number): Promise<string> {
+  const base = slugClean(desired) || genSlug(table === 'posts' ? 'post' : table === 'products' ? 'product' : 'category')
   let candidate = base
   for (let i = 0; i < 30; i++) {
     const row = excludeId
@@ -197,6 +219,28 @@ async function uniqueSlug(db: D1Database, table: 'posts' | 'products', desired: 
 function tagsToString(input: unknown): string {
   if (Array.isArray(input)) return parseTags(input.map((s) => String(s)).join(',')).join(',')
   return parseTags(str(input)).join(',')
+}
+
+async function resolveCategory(db: D1Database, input: unknown): Promise<number | null> {
+  const raw = str(input).trim()
+  if (!raw) return null
+  const cleaned = slugClean(raw)
+  const slugLike = !!cleaned && cleaned === raw.toLowerCase() && /^[a-z0-9][a-z0-9-]*$/.test(cleaned)
+  const existing = slugLike
+    ? await db
+        .prepare('SELECT id FROM categories WHERE slug = ? OR name = ? COLLATE NOCASE')
+        .bind(cleaned, raw)
+        .first<{ id: number }>()
+    : await db.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').bind(raw).first<{ id: number }>()
+  if (existing) return existing.id
+  const name = raw.slice(0, 40)
+  const slug = await uniqueSlug(db, 'categories', (slugLike ? cleaned : cleaned || name).slice(0, 80))
+  const now = nowIso()
+  const created = await db
+    .prepare('INSERT INTO categories (name, slug, description, sort, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?) RETURNING id')
+    .bind(name, slug, '', now, now)
+    .first<{ id: number }>()
+  return created?.id ?? null
 }
 
 async function authenticate(c: Context<AppEnv>): Promise<boolean> {
@@ -227,6 +271,7 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
           users: await one('SELECT COUNT(*) AS n FROM users'),
           available_cards: await one("SELECT COUNT(*) AS n FROM product_cards WHERE status = 'available'"),
           unused_redeem_codes: await one("SELECT COUNT(*) AS n FROM redeem_codes WHERE status = 'unused'"),
+          categories: await one('SELECT COUNT(*) AS n FROM categories'),
         },
       }
     }
@@ -234,18 +279,69 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
     case 'list_posts': {
       const status = str(args.status || 'all')
       const limit = Math.min(100, Math.max(1, toInt(args.limit, 20)))
-      const { results } = status === 'all'
-        ? await db.prepare('SELECT id, slug, title, excerpt, tags, status, views, published_at, updated_at FROM posts ORDER BY id DESC LIMIT ?').bind(limit).all()
-        : await db.prepare('SELECT id, slug, title, excerpt, tags, status, views, published_at, updated_at FROM posts WHERE status = ? ORDER BY id DESC LIMIT ?').bind(status, limit).all()
+      const where: string[] = ['1 = 1']
+      const binds: Array<string | number> = []
+      if (status !== 'all') { where.push('p.status = ?'); binds.push(status) }
+      const catInput = str(args.category).trim()
+      if (catInput) {
+        const catSlug = slugClean(catInput)
+        where.push('(c.slug = ? OR c.name = ? COLLATE NOCASE)')
+        binds.push(catSlug, catInput)
+      }
+      binds.push(limit)
+      const { results } = await db
+        .prepare(
+          `SELECT p.id, p.slug, p.title, p.excerpt, p.tags, p.status, p.views, p.pinned, p.category_id,
+                  c.name AS category_name, c.slug AS category_slug, p.published_at, p.updated_at
+           FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+           WHERE ${where.join(' AND ')} ORDER BY p.id DESC LIMIT ?`,
+        )
+        .bind(...binds)
+        .all()
       return { ok: true, result: results }
     }
 
     case 'get_post': {
       const post = args.id
-        ? await db.prepare('SELECT * FROM posts WHERE id = ?').bind(toInt(args.id)).first<Post>()
-        : await db.prepare('SELECT * FROM posts WHERE slug = ?').bind(str(args.slug)).first<Post>()
+        ? await db
+            .prepare('SELECT p.*, c.name AS category_name, c.slug AS category_slug FROM posts p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?')
+            .bind(toInt(args.id))
+            .first<Post>()
+        : await db
+            .prepare('SELECT p.*, c.name AS category_name, c.slug AS category_slug FROM posts p LEFT JOIN categories c ON c.id = p.category_id WHERE p.slug = ?')
+            .bind(str(args.slug))
+            .first<Post>()
       if (!post) return { ok: false, result: '文章不存在' }
       return { ok: true, result: post }
+    }
+
+    case 'list_categories': {
+      const { results } = await db
+        .prepare(
+          `SELECT c.id, c.name, c.slug, c.description, c.sort,
+             (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id) AS total,
+             (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.status = 'published') AS published
+           FROM categories c ORDER BY c.sort DESC, c.id ASC`,
+        )
+        .all()
+      return { ok: true, result: results }
+    }
+
+    case 'create_category': {
+      const name = str(args.name).trim().slice(0, 40)
+      if (!name) return { ok: false, result: 'name 必填' }
+      const slugInput = str(args.slug).trim() || name
+      const slug = slugClean(slugInput)
+      const existingByName = await db.prepare('SELECT * FROM categories WHERE name = ? COLLATE NOCASE').bind(name).first()
+      const existing = existingByName || (slug ? await db.prepare('SELECT * FROM categories WHERE slug = ?').bind(slug).first() : null)
+      if (existing) return { ok: true, result: { ...(existing as Record<string, unknown>), existed: true } }
+      const finalSlug = await uniqueSlug(db, 'categories', slug || slugInput)
+      const now = nowIso()
+      const created = await db
+        .prepare('INSERT INTO categories (name, slug, description, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *')
+        .bind(name, finalSlug, str(args.description).trim().slice(0, 200), toInt(args.sort, 0), now, now)
+        .first()
+      return { ok: true, result: { ...(created as Record<string, unknown>), existed: false } }
     }
 
     case 'create_post': {
@@ -255,13 +351,14 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const status = args.status === 'draft' ? 'draft' : 'published'
       const slug = await uniqueSlug(db, 'posts', str(args.slug).trim() || slugClean(title) || genSlug('post'))
       const excerpt = str(args.excerpt).trim() || truncate(plainText(content), 120)
+      const categoryId = args.category !== undefined ? await resolveCategory(db, args.category) : null
       const now = nowIso()
       const created = await db
         .prepare(
-          `INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, published_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, status`,
+          `INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, category_id, published_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, status, category_id`,
         )
-        .bind(slug, title, excerpt, content, str(args.cover).trim(), tagsToString(args.tags), status, status === 'published' ? now : null, now, now)
+        .bind(slug, title, excerpt, content, str(args.cover).trim(), tagsToString(args.tags), status, categoryId, status === 'published' ? now : null, now, now)
         .first()
       return { ok: true, result: { ...created, url: `/blog/${slug}` } }
     }
@@ -281,11 +378,12 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const excerpt = args.excerpt !== undefined ? str(args.excerpt).trim() : existing.excerpt
       const tags = args.tags !== undefined ? tagsToString(args.tags) : existing.tags
       const cover = args.cover !== undefined ? str(args.cover).trim() : existing.cover
+      const categoryId = args.category !== undefined ? await resolveCategory(db, args.category) : existing.category_id
       await db
-        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, published_at = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, excerpt, content, cover, tags, status, publishedAt, now, id)
+        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, category_id = ?, published_at = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, excerpt, content, cover, tags, status, categoryId, publishedAt, now, id)
         .run()
-      return { ok: true, result: { id, slug, title, status, url: `/blog/${slug}` } }
+      return { ok: true, result: { id, slug, title, status, category_id: categoryId, url: `/blog/${slug}` } }
     }
 
     case 'delete_post': {

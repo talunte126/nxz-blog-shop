@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import type { AppEnv, Post, Product, User } from '../lib/core'
+import type { AppEnv, Category, Post, Product, User } from '../lib/core'
 import {
   fmtDate,
   fmtDateTime,
@@ -18,13 +18,37 @@ import { renderMarkdown } from '../lib/markdown'
 import { purchaseProduct, redeemPointsCode } from '../lib/shop'
 
 export function registerPages(app: Hono<AppEnv>): void {
+  // ---------- Uploaded images (served from R2) ----------
+  app.get('/img/*', async (c) => {
+    const bucket = c.env.IMAGES
+    if (!bucket) return c.text('图片存储未启用', 404)
+    const key = c.req.path.replace(/^\/img\//, '')
+    if (!/^img\/[A-Za-z0-9/_.-]+$/.test(key) || key.includes('..')) return c.notFound()
+    const obj = await bucket.get(key)
+    if (!obj) return c.notFound()
+    const headers = new Headers()
+    obj.writeHttpMetadata(headers)
+    const type = (headers.get('content-type') || 'application/octet-stream').toLowerCase()
+    if (!type.startsWith('image/')) return c.notFound()
+    headers.set('content-type', type)
+    headers.set('x-content-type-options', 'nosniff')
+    headers.set('etag', obj.httpEtag)
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    return new Response(obj.body, { status: 200, headers })
+  })
+
   // ---------- Home ----------
   app.get('/', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
     const user = c.get('user')
     const { results: posts } = await db
-      .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY pinned DESC, published_at DESC, id DESC LIMIT 4")
+      .prepare(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.status = 'published'
+         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 4`,
+      )
       .all<Post>()
     const { results: products } = await db
       .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC LIMIT 6")
@@ -81,27 +105,66 @@ export function registerPages(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const tag = c.req.query('tag')?.trim() || ''
-    const { results: posts } = tag
-      ? await db
-          .prepare("SELECT * FROM posts WHERE status = 'published' AND (',' || tags || ',') LIKE ? ORDER BY pinned DESC, published_at DESC, id DESC")
-          .bind(`%${tag}%`)
-          .all<Post>()
-      : await db
-          .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY pinned DESC, published_at DESC, id DESC")
-          .all<Post>()
+    const catSlug = c.req.query('category')?.trim() || ''
+    const { results: catRows } = await db
+      .prepare(
+        `SELECT c.*, (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.status = 'published') AS post_count
+         FROM categories c ORDER BY c.sort DESC, c.id ASC`,
+      )
+      .all<Category & { post_count: number }>()
+    const categoryList = catRows ?? []
+    const activeCat = catSlug ? categoryList.find((x) => x.slug === catSlug) || null : null
+    const where: string[] = ["p.status = 'published'"]
+    const binds: Array<string | number> = []
+    if (activeCat) { where.push('p.category_id = ?'); binds.push(activeCat.id) }
+    if (tag) { where.push("(',' || p.tags || ',') LIKE ?"); binds.push(`%${tag}%`) }
+    const { results: posts } = await db
+      .prepare(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE ${where.join(' AND ')}
+         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC`,
+      )
+      .bind(...binds)
+      .all<Post>()
+    const totalPublished = categoryList.reduce((n, ct) => n + (ct.post_count || 0), 0)
+    const linkFor = (params: { category?: string; tag?: string }) => {
+      const sp = new URLSearchParams()
+      if (params.category) sp.set('category', params.category)
+      if (params.tag) sp.set('tag', params.tag)
+      const qs = sp.toString()
+      return `/blog${qs ? `?${qs}` : ''}`
+    }
+    const seoPath = linkFor({ category: activeCat?.slug, tag })
+    const pageTitle = tag ? `标签：${tag}` : activeCat ? `分类：${activeCat.name}` : '博客'
+    const seoDesc = tag ? `标签 #${tag} 下的全部文章` : activeCat ? activeCat.description || `${activeCat.name} 分类下的全部文章` : undefined
     return c.html(
-      <Layout title={tag ? `标签：${tag}` : '博客'} settings={settings} user={c.get('user')} active="blog" seo={{ path: tag ? `/blog?tag=${encodeURIComponent(tag)}` : '/blog', description: tag ? `标签 #${tag} 下的全部文章` : undefined }}>
+      <Layout title={pageTitle} settings={settings} user={c.get('user')} active="blog" seo={{ path: seoPath, description: seoDesc }}>
         <div class="page-head">
-          <h1>博客</h1>
-          <p class="muted">AI 实战、工具折腾与思考记录。</p>
+          <h1>{activeCat ? activeCat.name : '博客'}</h1>
+          <p class="muted">{activeCat ? activeCat.description || `「${activeCat.name}」分类下的文章。` : 'AI 实战、工具折腾与思考记录。'}</p>
         </div>
-        {tag ? (
-          <p class="muted">
-            当前标签：<strong>#{tag}</strong> · <a href="/blog">清除筛选</a>
+        {categoryList.length > 0 ? (
+          <div class="cat-bar">
+            <a class={`cat-chip ${!activeCat ? 'active' : ''}`} href={linkFor({ tag })}>全部 <span class="count">{totalPublished}</span></a>
+            {categoryList.map((ct) => (
+              <a class={`cat-chip ${activeCat?.id === ct.id ? 'active' : ''}`} href={linkFor({ category: ct.slug, tag })}>
+                {ct.name} <span class="count">{ct.post_count}</span>
+              </a>
+            ))}
+          </div>
+        ) : null}
+        {tag || activeCat ? (
+          <p class="muted small filter-note">
+            当前筛选：
+            {activeCat ? <span>分类 <strong>{activeCat.name}</strong> · <a href={linkFor({ tag })}>清除分类</a></span> : null}
+            {activeCat && tag ? <span>　</span> : null}
+            {tag ? <span>标签 <strong>#{tag}</strong> · <a href={linkFor({ category: activeCat?.slug })}>清除标签</a></span> : null}
+            <span>　<a href="/blog">查看全部文章</a></span>
           </p>
         ) : null}
         {posts.length === 0 ? (
-          <p class="empty">暂时没有文章。</p>
+          <p class="empty">{tag || activeCat ? '当前筛选下暂无文章。' : '暂时没有文章。'}</p>
         ) : (
           <div class="post-grid">
             {posts.map((p) => (
@@ -117,7 +180,11 @@ export function registerPages(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const post = await db
-      .prepare("SELECT * FROM posts WHERE slug = ? AND status = 'published'")
+      .prepare(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.slug = ? AND p.status = 'published'`,
+      )
       .bind(c.req.param('slug'))
       .first<Post>()
     if (!post) return c.notFound()
@@ -136,6 +203,7 @@ export function registerPages(app: Hono<AppEnv>): void {
           <a class="back" href="/blog">← 返回博客</a>
           <h1>{post.title}</h1>
           <div class="meta">
+            {post.category_name ? <a class="tag cat-tag" href={`/blog?category=${encodeURIComponent(post.category_slug || '')}`}>{post.category_name}</a> : null}
             <span>{fmtDate(post.published_at || post.created_at)}</span>
             <span>· 阅读 {post.views + 1}</span>
             {post.pinned ? <span class="badge ok">置顶</span> : null}
@@ -505,6 +573,7 @@ function PostCard({ post }: { post: Post }) {
         {post.cover ? <img src={post.cover} alt={post.title} loading="lazy" /> : <div class="cover-pattern" />}
       </div>
       <div class="card-body">
+        {post.category_name ? <span class="card-cat">{post.category_name}</span> : null}
         <h3>{post.title}</h3>
         <p class="muted">{excerpt}</p>
         <div class="card-foot">

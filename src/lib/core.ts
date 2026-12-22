@@ -3,6 +3,8 @@ import type { D1Database } from '@cloudflare/workers-types'
 export interface Env {
   DB: D1Database
   ASSETS: Fetcher
+  /** R2 bucket for uploaded images. Optional until R2 is enabled on the account. */
+  IMAGES?: R2Bucket
   SETUP_KEY?: string
   MCP_API_KEY?: string
   SITE_URL?: string
@@ -26,6 +28,16 @@ export interface User {
   last_login_at: string | null
 }
 
+export interface Category {
+  id: number
+  name: string
+  slug: string
+  description: string
+  sort: number
+  created_at: string
+  updated_at: string
+}
+
 export interface Post {
   id: number
   slug: string
@@ -36,6 +48,9 @@ export interface Post {
   tags: string
   status: 'draft' | 'published' | string
   pinned: number
+  category_id: number | null
+  category_name?: string | null
+  category_slug?: string | null
   published_at: string | null
   views: number
   created_at: string
