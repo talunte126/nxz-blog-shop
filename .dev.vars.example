@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local development (never commit .dev.vars).
+SETUP_KEY=local-dev-setup-key-change-me
+SITE_URL=http://127.0.0.1:8787
+# Optional: static bearer token for MCP (in addition to keys created in admin).
+# MCP_API_KEY=nxz_xxx

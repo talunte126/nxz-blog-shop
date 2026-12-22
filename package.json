@@ -1,0 +1,25 @@
+{
+  "name": "nxz-blog-shop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "逆行者AI 博客 + 积分商城（Cloudflare Workers + D1，兑换码积分制，支持 MCP）",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply nxz-blog-shop --local",
+    "db:migrate:remote": "wrangler d1 migrations apply nxz-blog-shop --remote",
+    "preview:node": "node scripts/node-server.mjs",
+    "test": "node scripts/test-flow.mjs"
+  },
+  "dependencies": {
+    "hono": "^5.0.4",
+    "marked": "^18.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.176.2"
+  }
+}

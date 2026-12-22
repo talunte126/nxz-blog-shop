@@ -1,0 +1,12 @@
+node_modules/
+dist/
+tmp/
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.dev.vars.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log

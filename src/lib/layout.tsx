@@ -1,0 +1,110 @@
+import type { FC, PropsWithChildren } from 'hono/jsx'
+import type { User } from './core'
+
+export interface LayoutProps {
+  title?: string
+  settings: Record<string, string>
+  user: User | null
+  active?: string
+  ok?: string
+  err?: string
+}
+
+function navClass(active: string | undefined, key: string): string {
+  return active === key ? 'active' : ''
+}
+
+export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
+  const { title, settings, user, active, ok, err, children } = props
+  const siteName = settings.site_name || '逆行者AI'
+  const subtitle = settings.site_subtitle || ''
+  return (
+    <html lang="zh-CN">
+      <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{title ? `${title} · ${siteName}` : `${siteName} · ${subtitle}`}</title>
+        <meta name="description" content={settings.seo_keywords || subtitle} />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="stylesheet" href="/style.css" />
+      </head>
+      <body>
+        <header class="site-header">
+          <div class="container header-inner">
+            <a class="brand" href="/">
+              <span class="brand-mark">逆</span>
+              <span class="brand-text">
+                <strong>{siteName}</strong>
+                <small>{subtitle}</small>
+              </span>
+            </a>
+            <nav class="site-nav">
+              <a class={navClass(active, 'home')} href="/">首页</a>
+              <a class={navClass(active, 'blog')} href="/blog">博客</a>
+              <a class={navClass(active, 'shop')} href="/shop">积分商城</a>
+              {user ? (
+                <>
+                  <a class={navClass(active, 'me')} href="/me">个人中心</a>
+                  {user.role === 'admin' ? (
+                    <a class={navClass(active, 'admin')} href="/admin">管理后台</a>
+                  ) : null}
+                  <form method="post" action="/logout" class="inline-form">
+                    <button type="submit" class="link-btn">退出</button>
+                  </form>
+                </>
+              ) : (
+                <>
+                  <a class={navClass(active, 'login')} href="/login">登录</a>
+                  <a class="btn btn-sm" href="/register">注册</a>
+                </>
+              )}
+            </nav>
+          </div>
+        </header>
+
+        {settings.announcement ? (
+          <div class="announce">
+            <div class="container">{settings.announcement}</div>
+          </div>
+        ) : null}
+
+        {ok ? (
+          <div class="container">
+            <div class="flash ok">{ok}</div>
+          </div>
+        ) : null}
+        {err ? (
+          <div class="container">
+            <div class="flash err">{err}</div>
+          </div>
+        ) : null}
+
+        <main class="container main">{children}</main>
+
+        <footer class="site-footer">
+          <div class="container footer-inner">
+            <div>
+              <strong>{settings.footer_text || siteName}</strong>
+              <p class="muted small">{settings.contact || ''}</p>
+            </div>
+            <div class="footer-links">
+              <a href="/blog">博客</a>
+              <a href="/shop">积分商城</a>
+              <a href="/me">个人中心</a>
+              {settings.icp ? <span class="muted small">{settings.icp}</span> : null}
+            </div>
+          </div>
+        </footer>
+        <script src="/app.js"></script>
+      </body>
+    </html>
+  )
+}
+
+export function noticeFrom(query: (k: string) => string | undefined): { ok?: string; err?: string } {
+  return { ok: query('ok') || undefined, err: query('err') || undefined }
+}
+
+export function withMsg(base: string, key: 'ok' | 'err', msg: string): string {
+  return `${base}${base.includes('?') ? '&' : '?'}${key}=${encodeURIComponent(msg)}`
+}
