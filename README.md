@@ -4,6 +4,9 @@
 
 内置 **MCP（Model Context Protocol）** 服务端，AI 客户端可以通过 MCP 直接发博客、上架商品、导入卡密、生成兑换码。
 
+- 线上地址：https://shop.piaoliu.ccwu.cc （备用 https://nxz-blog-shop.talunte.workers.dev ）
+- 初始管理员通过 `/setup`（校验 `SETUP_KEY`）创建；登录入口 `/login`
+
 ## 功能
 
 **博客**
