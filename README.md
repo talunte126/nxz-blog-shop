@@ -1,0 +1,1 @@
+# nxz-blog-shop
