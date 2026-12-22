@@ -35,6 +35,7 @@ export interface Post {
   cover: string
   tags: string
   status: 'draft' | 'published' | string
+  pinned: number
   published_at: string | null
   views: number
   created_at: string
@@ -118,6 +119,9 @@ export interface ApiKey {
 export const DEFAULT_SETTINGS: Record<string, string> = {
   site_name: '逆行者AI',
   site_subtitle: 'AI 实战笔记 · 积分商城',
+  logo_mark: '逆',
+  site_url: '',
+  hero_badge: '逆行者AI · 博客 + 积分商城',
   hero_title: '把 AI 用明白，把好物带回家',
   hero_desc: '这里是逆行者的 AI 博客与积分商城：读实战文章、攒积分、兑换精选数字好物。',
   announcement: '',
@@ -126,7 +130,14 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   icp: '',
   seo_keywords: 'AI, 博客, 积分商城, 提示词, 教程',
   shop_intro: '用积分兑换数字好物。积分通过兑换码获得，联系站长购买兑换码后在此兑换。',
+  theme_mode: 'light',      // light | dark | auto（auto = 跟随系统）
+  accent_preset: 'orange',  // orange | blue | emerald | violet | rose
+  layout_width: 'standard', // standard | wide
 }
+
+export const THEME_MODES = ['light', 'dark', 'auto'] as const
+export const ACCENT_PRESETS = ['orange', 'blue', 'emerald', 'violet', 'rose'] as const
+export const LAYOUT_WIDTHS = ['standard', 'wide'] as const
 
 export async function getSettings(db: D1Database): Promise<Record<string, string>> {
   const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>()

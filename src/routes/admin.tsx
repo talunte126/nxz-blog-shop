@@ -59,6 +59,10 @@ async function uniqueSlug(db: D1Database, table: 'posts' | 'products', desired: 
   return `${base}-${Date.now().toString(36)}`
 }
 
+function safeBack(v: string, fallback: string): string {
+  return v.startsWith('/admin/') && !v.startsWith('//') ? v : fallback
+}
+
 function endOfDay(dateStr: string): string | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null
   const d = new Date(`${dateStr}T23:59:59+08:00`)
@@ -143,29 +147,85 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const { results: posts } = await db.prepare('SELECT * FROM posts ORDER BY id DESC LIMIT 200').all<Post>()
+    const statusFilter = c.req.query('status') === 'published' || c.req.query('status') === 'draft' ? (c.req.query('status') as string) : ''
+    const q = (c.req.query('q') || '').trim()
+    const where: string[] = ['1 = 1']
+    const binds: string[] = []
+    if (statusFilter) { where.push('status = ?'); binds.push(statusFilter) }
+    if (q) { where.push('(title LIKE ? OR slug LIKE ? OR tags LIKE ?)'); binds.push(`%${q}%`, `%${q}%`, `%${q}%`) }
+    const { results: posts } = await db
+      .prepare(`SELECT * FROM posts WHERE ${where.join(' AND ')} ORDER BY pinned DESC, id DESC LIMIT 200`)
+      .bind(...binds)
+      .all<Post>()
+    const counts = { all: 0, published: 0, draft: 0 }
+    const { results: countRows } = await db.prepare('SELECT status, COUNT(*) AS n FROM posts GROUP BY status').all<{ status: string; n: number }>()
+    for (const r of countRows ?? []) {
+      counts.all += r.n
+      if (r.status === 'published') counts.published = r.n
+      if (r.status === 'draft') counts.draft = r.n
+    }
+    const tabHref = (st: string) => {
+      const params = new URLSearchParams()
+      if (st) params.set('status', st)
+      if (q) params.set('q', q)
+      const qs = params.toString()
+      return `/admin/posts${qs ? `?${qs}` : ''}`
+    }
+    const here = new URLSearchParams()
+    if (statusFilter) here.set('status', statusFilter)
+    if (q) here.set('q', q)
+    const back = `/admin/posts${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
       <Layout title="文章管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
         <div class="page-head row-between">
-          <div><h1>文章管理</h1><p class="muted">共 {posts.length} 篇</p></div>
+          <div>
+            <h1>文章管理</h1>
+            <p class="muted">共 {counts.all} 篇 · 已发布 {counts.published} · 草稿 {counts.draft}。置顶文章会排在首页和博客列表最前。</p>
+          </div>
           <a class="btn" href="/admin/posts/new">写文章</a>
         </div>
         <AdminNav tab="posts" />
-        {posts.length === 0 ? <p class="empty">还没有文章。</p> : (
+        <div class="toolbar">
+          <div class="tabs">
+            <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
+            <a class={`tab ${statusFilter === 'published' ? 'active' : ''}`} href={tabHref('published')}>已发布 <span class="count">{counts.published}</span></a>
+            <a class={`tab ${statusFilter === 'draft' ? 'active' : ''}`} href={tabHref('draft')}>草稿 <span class="count">{counts.draft}</span></a>
+          </div>
+          <form method="get" action="/admin/posts" class="search-form">
+            {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
+            <input type="text" name="q" value={q} placeholder="搜索标题 / slug / 标签" />
+            <button class="btn btn-sm ghost" type="submit">搜索</button>
+          </form>
+        </div>
+        {posts.length === 0 ? <p class="empty">{q || statusFilter ? '没有符合条件的文章。' : '还没有文章。'}</p> : (
           <div class="table-wrap">
             <table class="table">
               <thead><tr><th>标题</th><th>状态</th><th>标签</th><th>阅读</th><th>发布时间</th><th>操作</th></tr></thead>
               <tbody>
                 {posts.map((p) => (
                   <tr>
-                    <td><a href={`/blog/${encodeURIComponent(p.slug)}`} target="_blank">{p.title}</a><div class="muted small">/{p.slug}</div></td>
+                    <td>
+                      {p.pinned ? <span class="badge ok">置顶</span> : null}{' '}
+                      <a href={`/blog/${encodeURIComponent(p.slug)}`} target="_blank">{p.title}</a>
+                      <div class="muted small">/{p.slug}</div>
+                    </td>
                     <td><span class={`badge ${p.status === 'published' ? 'ok' : ''}`}>{p.status === 'published' ? '已发布' : '草稿'}</span></td>
                     <td>{p.tags}</td>
                     <td>{p.views}</td>
                     <td>{fmtDate(p.published_at || p.created_at)}</td>
                     <td class="actions">
                       <a class="btn btn-sm ghost" href={`/admin/posts/${p.id}/edit`}>编辑</a>
-                      <form method="post" action={`/admin/posts/${p.id}/delete`} class="inline-form" data-confirm="确定删除这篇文章？">
+                      <form method="post" action={`/admin/posts/${p.id}/pin`} class="inline-form">
+                        <input type="hidden" name="back" value={back} />
+                        <button class="btn btn-sm ghost" type="submit">{p.pinned ? '取消置顶' : '置顶'}</button>
+                      </form>
+                      <form method="post" action={`/admin/posts/${p.id}/status`} class="inline-form">
+                        <input type="hidden" name="back" value={back} />
+                        <input type="hidden" name="status" value={p.status === 'published' ? 'draft' : 'published'} />
+                        <button class="btn btn-sm ghost" type="submit">{p.status === 'published' ? '转草稿' : '发布'}</button>
+                      </form>
+                      <form method="post" action={`/admin/posts/${p.id}/delete`} class="inline-form" data-confirm="确定删除这篇文章？删除后不可恢复。">
+                        <input type="hidden" name="back" value={back} />
                         <button class="btn btn-sm danger" type="submit">删除</button>
                       </form>
                     </td>
@@ -204,6 +264,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const tags = parseTags(str(form.tags)).join(',')
     const excerpt = str(form.excerpt).trim() || truncate(plainText(content), 120)
     const cover = str(form.cover).trim()
+    const pinned = str(form.pinned) === '1' ? 1 : 0
     const now = nowIso()
     const slugInput = str(form.slug).trim() || title
     if (id) {
@@ -212,23 +273,50 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       const slug = await uniqueSlug(db, 'posts', slugInput || existing.slug, id)
       const publishedAt = status === 'published' ? existing.published_at || now : existing.published_at
       await db
-        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, published_at = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, excerpt, content, cover, tags, status, publishedAt, now, id)
+        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, pinned = ?, published_at = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, excerpt, content, cover, tags, status, pinned, publishedAt, now, id)
         .run()
       return c.redirect(withMsg('/admin/posts', 'ok', '文章已更新'))
     }
     const slug = await uniqueSlug(db, 'posts', slugInput || genSlug('post'))
     await db
-      .prepare('INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(slug, title, excerpt, content, cover, tags, status, status === 'published' ? now : null, now, now)
+      .prepare('INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(slug, title, excerpt, content, cover, tags, status, pinned, status === 'published' ? now : null, now, now)
       .run()
     return c.redirect(withMsg('/admin/posts', 'ok', '文章已创建'))
   })
 
   app.post('/admin/posts/:id/delete', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
+    const form = await c.req.parseBody()
     await c.env.DB.prepare('DELETE FROM posts WHERE id = ?').bind(toInt(c.req.param('id'))).run()
-    return c.redirect(withMsg('/admin/posts', 'ok', '文章已删除'))
+    return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', '文章已删除'))
+  })
+
+  app.post('/admin/posts/:id/pin', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const form = await c.req.parseBody()
+    const post = await db.prepare('SELECT id, pinned FROM posts WHERE id = ?').bind(id).first<{ id: number; pinned: number }>()
+    if (!post) return c.notFound()
+    const next = post.pinned ? 0 : 1
+    await db.prepare('UPDATE posts SET pinned = ?, updated_at = ? WHERE id = ?').bind(next, nowIso(), id).run()
+    return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', next ? '文章已置顶' : '已取消置顶'))
+  })
+
+  app.post('/admin/posts/:id/status', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const form = await c.req.parseBody()
+    const post = await db.prepare('SELECT id, status, published_at FROM posts WHERE id = ?').bind(id).first<Post>()
+    if (!post) return c.notFound()
+    const next = str(form.status) === 'published' ? 'published' : 'draft'
+    const now = nowIso()
+    const publishedAt = next === 'published' ? post.published_at || now : post.published_at
+    await db.prepare('UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ?').bind(next, publishedAt, now, id).run()
+    return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', next === 'published' ? '文章已发布' : '文章已转为草稿'))
   })
 
   // ---------- Products ----------
@@ -236,15 +324,57 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const { results: products } = await db.prepare('SELECT * FROM products ORDER BY id DESC LIMIT 200').all<Product>()
+    const rawStatus = c.req.query('status') || ''
+    const statusFilter = ['active', 'hidden', 'soldout'].includes(rawStatus) ? rawStatus : ''
+    const q = (c.req.query('q') || '').trim()
+    const where: string[] = ['1 = 1']
+    const binds: string[] = []
+    if (statusFilter === 'active') where.push("status = 'active'")
+    else if (statusFilter === 'hidden') where.push("status = 'hidden'")
+    else if (statusFilter === 'soldout') where.push("status = 'active' AND stock = 0")
+    if (q) { where.push('(title LIKE ? OR slug LIKE ? OR summary LIKE ?)'); binds.push(`%${q}%`, `%${q}%`, `%${q}%`) }
+    const { results: products } = await db
+      .prepare(`SELECT * FROM products WHERE ${where.join(' AND ')} ORDER BY status = 'hidden', sort DESC, id DESC LIMIT 200`)
+      .bind(...binds)
+      .all<Product>()
+    const cnt = await db
+      .prepare(
+        "SELECT SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status = 'hidden' THEN 1 ELSE 0 END) AS hidden, SUM(CASE WHEN status = 'active' AND stock = 0 THEN 1 ELSE 0 END) AS soldout, COUNT(*) AS total FROM products",
+      )
+      .first<{ active: number | null; hidden: number | null; soldout: number | null; total: number }>()
+    const counts = { all: cnt?.total ?? 0, active: cnt?.active ?? 0, hidden: cnt?.hidden ?? 0, soldout: cnt?.soldout ?? 0 }
+    const tabHref = (st: string) => {
+      const params = new URLSearchParams()
+      if (st) params.set('status', st)
+      if (q) params.set('q', q)
+      const qs = params.toString()
+      return `/admin/products${qs ? `?${qs}` : ''}`
+    }
+    const here = new URLSearchParams()
+    if (statusFilter) here.set('status', statusFilter)
+    if (q) here.set('q', q)
+    const back = `/admin/products${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
       <Layout title="商品管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
         <div class="page-head row-between">
-          <div><h1>商品管理</h1><p class="muted">积分定价的商品；卡密类商品库存由可用卡密数量自动计算。</p></div>
+          <div><h1>商品管理</h1><p class="muted">共 {counts.all} 个商品 · 在售 {counts.active} · 已售罄 {counts.soldout} · 下架 {counts.hidden}。卡密类商品库存由可用卡密数量自动计算。</p></div>
           <a class="btn" href="/admin/products/new">新建商品</a>
         </div>
         <AdminNav tab="products" />
-        {products.length === 0 ? <p class="empty">还没有商品。</p> : (
+        <div class="toolbar">
+          <div class="tabs">
+            <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
+            <a class={`tab ${statusFilter === 'active' ? 'active' : ''}`} href={tabHref('active')}>在售 <span class="count">{counts.active}</span></a>
+            <a class={`tab ${statusFilter === 'soldout' ? 'active' : ''}`} href={tabHref('soldout')}>已售罄 <span class="count">{counts.soldout}</span></a>
+            <a class={`tab ${statusFilter === 'hidden' ? 'active' : ''}`} href={tabHref('hidden')}>下架 <span class="count">{counts.hidden}</span></a>
+          </div>
+          <form method="get" action="/admin/products" class="search-form">
+            {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
+            <input type="text" name="q" value={q} placeholder="搜索商品名称 / slug" />
+            <button class="btn btn-sm ghost" type="submit">搜索</button>
+          </form>
+        </div>
+        {products.length === 0 ? <p class="empty">{q || statusFilter ? '没有符合条件的商品。' : '还没有商品。'}</p> : (
           <div class="table-wrap">
             <table class="table">
               <thead><tr><th>商品</th><th>积分</th><th>交付</th><th>库存</th><th>状态</th><th>操作</th></tr></thead>
@@ -255,11 +385,16 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                     <td>{p.price_points}</td>
                     <td>{p.delivery_type === 'card' ? '卡密' : '固定内容'}</td>
                     <td>{p.delivery_type === 'card' ? `${p.stock} 张` : p.stock === -1 ? '不限' : p.stock}</td>
-                    <td><span class={`badge ${p.status === 'active' ? 'ok' : ''}`}>{p.status === 'active' ? '在售' : '下架'}</span></td>
+                    <td><span class={`badge ${p.status === 'active' ? (p.stock === 0 ? 'bad' : 'ok') : ''}`}>{p.status === 'active' ? (p.stock === 0 ? '已售罄' : '在售') : '下架'}</span></td>
                     <td class="actions">
                       <a class="btn btn-sm ghost" href={`/admin/products/${p.id}/edit`}>编辑</a>
                       {p.delivery_type === 'card' ? <a class="btn btn-sm ghost" href={`/admin/products/${p.id}/cards`}>卡密</a> : null}
-                      <form method="post" action={`/admin/products/${p.id}/delete`} class="inline-form" data-confirm="确定删除该商品及其卡密？">
+                      <form method="post" action={`/admin/products/${p.id}/status`} class="inline-form">
+                        <input type="hidden" name="back" value={back} />
+                        <input type="hidden" name="status" value={p.status === 'active' ? 'hidden' : 'active'} />
+                        <button class="btn btn-sm ghost" type="submit">{p.status === 'active' ? '下架' : '上架'}</button>
+                      </form>
+                      <form method="post" action={`/admin/products/${p.id}/delete`} class="inline-form" data-confirm="确定删除该商品及其全部卡密？删除后不可恢复。">
                         <button class="btn btn-sm danger" type="submit">删除</button>
                       </form>
                     </td>
@@ -323,6 +458,18 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     return c.redirect(withMsg('/admin/products', 'ok', '商品已创建，可继续添加卡密'))
   })
 
+  app.post('/admin/products/:id/status', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const form = await c.req.parseBody()
+    const product = await db.prepare('SELECT id FROM products WHERE id = ?').bind(id).first<{ id: number }>()
+    if (!product) return c.notFound()
+    const next = str(form.status) === 'hidden' ? 'hidden' : 'active'
+    await db.prepare('UPDATE products SET status = ?, updated_at = ? WHERE id = ?').bind(next, nowIso(), id).run()
+    return c.redirect(withMsg(safeBack(str(form.back), '/admin/products'), 'ok', next === 'active' ? '商品已上架' : '商品已下架'))
+  })
+
   app.post('/admin/products/:id/delete', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
@@ -345,12 +492,19 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .prepare("SELECT * FROM product_cards WHERE product_id = ? ORDER BY CASE status WHEN 'available' THEN 0 WHEN 'sold' THEN 1 ELSE 2 END, id DESC LIMIT 300")
       .bind(id)
       .all<{ id: number; content: string; status: string; order_id: number | null; sold_at: string | null; created_at: string }>()
+    const cardCnt = await db
+      .prepare("SELECT SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) AS available, SUM(CASE WHEN status = 'sold' THEN 1 ELSE 0 END) AS sold, SUM(CASE WHEN status = 'disabled' THEN 1 ELSE 0 END) AS disabled FROM product_cards WHERE product_id = ?")
+      .bind(id)
+      .first<{ available: number | null; sold: number | null; disabled: number | null }>()
     return c.html(
       <Layout title={`卡密 · ${product.title}`} settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
         <a class="back" href="/admin/products">← 返回商品管理</a>
-        <div class="page-head">
-          <h1>卡密库存：{product.title}</h1>
-          <p class="muted">每行一条卡密/账号，批量导入后用户兑换自动发放。当前可用 {product.stock} 张。</p>
+        <div class="page-head row-between">
+          <div>
+            <h1>卡密库存：{product.title}</h1>
+            <p class="muted">每行一条卡密/账号，批量导入后用户兑换自动发放。可用 {cardCnt?.available ?? 0} 张 · 已售 {cardCnt?.sold ?? 0} 张 · 停用 {cardCnt?.disabled ?? 0} 张。</p>
+          </div>
+          <a class="btn ghost" href={`/admin/products/${id}/cards/export.csv`}>导出全部卡密 CSV</a>
         </div>
         <AdminNav tab="products" />
         <section class="section card">
@@ -413,6 +567,30 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     }
     await recomputeCardStock(db, id)
     return c.redirect(withMsg(`/admin/products/${id}/cards`, 'ok', `导入成功 ${fresh.length} 条${lines.length > fresh.length ? `，跳过重复 ${lines.length - fresh.length} 条` : ''}`))
+  })
+
+  app.get('/admin/products/:id/cards/export.csv', async (c) => {
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const product = await db.prepare('SELECT * FROM products WHERE id = ?').bind(id).first<Product>()
+    if (!product) return c.notFound()
+    const { results: cards } = await db
+      .prepare('SELECT content, status, order_id, sold_at, created_at FROM product_cards WHERE product_id = ? ORDER BY id ASC')
+      .bind(id)
+      .all<{ content: string; status: string; order_id: number | null; sold_at: string | null; created_at: string }>()
+    const label = (st: string) => (st === 'available' ? '可用' : st === 'sold' ? '已售' : '停用')
+    const rows = [
+      '卡密内容,状态,关联订单ID,售出时间,导入时间',
+      ...(cards ?? []).map((r) => [csvCell(r.content), csvCell(label(r.status)), csvCell(r.order_id ?? ''), csvCell(r.sold_at || ''), csvCell(r.created_at)].join(',')),
+    ]
+    const csv = '\uFEFF' + rows.join('\r\n')
+    return new Response(csv, {
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="cards-product-${id}.csv"`,
+        'Cache-Control': 'no-store',
+      },
+    })
   })
 
   app.post('/admin/cards/:id/delete', async (c) => {
@@ -729,22 +907,58 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const modeLabel: Record<string, string> = { light: '浅色', dark: '深色', auto: '跟随系统' }
     return c.html(
       <Layout title="站点设置" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
-        <div class="page-head"><h1>站点设置</h1><p class="muted">站点名称、首页文案、公告、联系方式等。</p></div>
+        <div class="page-head row-between">
+          <div>
+            <h1>站点设置</h1>
+            <p class="muted">
+              基础信息、首页文案、主题外观与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局。
+            </p>
+          </div>
+          <a class="btn ghost" href="/" target="_blank">预览前台 ↗</a>
+        </div>
         <AdminNav tab="settings" />
-        <form method="post" action="/admin/settings" class="form card settings-form">
-          {Object.keys(DEFAULT_SETTINGS).map((key) => (
-            <label>
-              {SETTING_LABELS[key] || key}
-              {key === 'hero_desc' || key === 'shop_intro' || key === 'announcement' || key === 'footer_text' ? (
-                <textarea name={key} rows={key === 'hero_desc' || key === 'shop_intro' ? 3 : 2}>{settings[key] || ''}</textarea>
-              ) : (
-                <input type="text" name={key} value={settings[key] || ''} />
-              )}
-            </label>
+        <form method="post" action="/admin/settings" class="form settings-form">
+          {SETTING_GROUPS.map((g) => (
+            <section class="card settings-section">
+              <h2>{g.title}</h2>
+              {g.desc ? <p class="muted small">{g.desc}</p> : null}
+              <div class="settings-grid">
+                {g.fields.map((f) => (
+                  <label class={f.wide || f.type === 'textarea' ? 'span-2' : ''}>
+                    {f.label}
+                    {f.type === 'textarea' ? (
+                      <textarea name={f.key} rows={f.rows || 2} placeholder={f.placeholder || ''}>{settings[f.key] || ''}</textarea>
+                    ) : f.type === 'select' ? (
+                      <select name={f.key}>
+                        {(f.options || []).map(([val, text]) => (
+                          <option value={val} selected={settings[f.key] === val}>{text}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input type={f.type === 'url' ? 'url' : 'text'} name={f.key} value={settings[f.key] || ''} placeholder={f.placeholder || ''} />
+                    )}
+                    {f.hint ? <span class="hint">{f.hint}</span> : null}
+                    {f.key === 'accent_preset' ? (
+                      <span class="preset-row" aria-hidden="true">
+                        <span class="preset-chip"><i class="preset-dot" style="background:#ea580c" />活力橙</span>
+                        <span class="preset-chip"><i class="preset-dot" style="background:#2563eb" />科技蓝</span>
+                        <span class="preset-chip"><i class="preset-dot" style="background:#059669" />清新绿</span>
+                        <span class="preset-chip"><i class="preset-dot" style="background:#7c3aed" />梦幻紫</span>
+                        <span class="preset-chip"><i class="preset-dot" style="background:#e11d48" />玫瑰红</span>
+                      </span>
+                    ) : null}
+                  </label>
+                ))}
+              </div>
+            </section>
           ))}
-          <button class="btn" type="submit">保存设置</button>
+          <div>
+            <button class="btn" type="submit">保存全部设置</button>
+            <span class="muted small" style="margin-left:0.6rem">保存后立即在整站生效（主题、强调色、布局宽度无需重新部署）。</span>
+          </div>
         </form>
       </Layout>,
     )
@@ -754,26 +968,90 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const form = await c.req.parseBody()
     const values: Record<string, string> = {}
+    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp'])
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (key in form) values[key] = str(form[key]).slice(0, 2000)
+      if (!(key in form)) continue
+      let v = str(form[key]).slice(0, 2000)
+      const allowed = SETTING_CHOICES[key]
+      if (allowed) {
+        if (!allowed.includes(v)) continue
+      } else if (trimKeys.has(key)) {
+        v = v.trim()
+      }
+      values[key] = v
     }
     await saveSettings(c.env.DB, values)
-    return c.redirect(withMsg('/admin/settings', 'ok', '设置已保存'))
+    return c.redirect(withMsg('/admin/settings', 'ok', '设置已保存，已即时生效'))
   })
 }
 
-const SETTING_LABELS: Record<string, string> = {
-  site_name: '站点名称',
-  site_subtitle: '副标题',
-  hero_title: '首页大标题',
-  hero_desc: '首页介绍',
-  announcement: '顶部公告（留空不显示）',
-  contact: '联系方式',
-  footer_text: '页脚版权文字',
-  icp: '备案号（可选）',
-  seo_keywords: 'SEO 关键词/描述',
-  shop_intro: '商城介绍',
+const ACCENT_LABEL: Record<string, string> = { orange: '活力橙', blue: '科技蓝', emerald: '清新绿', violet: '梦幻紫', rose: '玫瑰红' }
+
+const SETTING_CHOICES: Record<string, string[]> = {
+  theme_mode: ['light', 'dark', 'auto'],
+  accent_preset: ['orange', 'blue', 'emerald', 'violet', 'rose'],
+  layout_width: ['standard', 'wide'],
 }
+
+interface SettingField {
+  key: string
+  label: string
+  type?: 'text' | 'textarea' | 'select' | 'url'
+  rows?: number
+  wide?: boolean
+  placeholder?: string
+  hint?: string
+  options?: Array<[string, string]>
+}
+
+interface SettingGroup {
+  title: string
+  desc?: string
+  fields: SettingField[]
+}
+
+const SETTING_GROUPS: SettingGroup[] = [
+  {
+    title: '基础信息',
+    desc: '站点名称、导航栏字标与公开访问地址。',
+    fields: [
+      { key: 'site_name', label: '站点名称' },
+      { key: 'site_subtitle', label: '副标题' },
+      { key: 'logo_mark', label: 'Logo 字标', placeholder: '逆', hint: '导航栏左侧方块里的字，建议 1~2 个字' },
+      { key: 'site_url', label: '站点公开地址', type: 'url', placeholder: 'https://shop.example.com', hint: '用于 canonical / 社交分享链接，留空不输出' },
+    ],
+  },
+  {
+    title: '首页与文案',
+    desc: '首页 Hero、顶部公告与商城介绍。',
+    fields: [
+      { key: 'hero_badge', label: '首页小标签', wide: true },
+      { key: 'hero_title', label: '首页大标题', wide: true },
+      { key: 'hero_desc', label: '首页介绍', type: 'textarea', rows: 3 },
+      { key: 'shop_intro', label: '商城介绍', type: 'textarea', rows: 2, hint: '显示在 /shop 标题下方' },
+      { key: 'announcement', label: '顶部公告', type: 'textarea', rows: 2, hint: '留空则不显示' },
+    ],
+  },
+  {
+    title: '主题外观',
+    desc: '默认主题模式、强调色与页面宽度；访客也可以用导航栏右侧按钮临时切换浅色 / 深色 / 跟随系统。',
+    fields: [
+      { key: 'theme_mode', label: '默认主题模式', type: 'select', options: [['light', '浅色'], ['dark', '深色'], ['auto', '跟随系统']] },
+      { key: 'accent_preset', label: '强调色', type: 'select', options: [['orange', '活力橙'], ['blue', '科技蓝'], ['emerald', '清新绿'], ['violet', '梦幻紫'], ['rose', '玫瑰红']] },
+      { key: 'layout_width', label: '页面宽度', type: 'select', options: [['standard', '标准（1080px）'], ['wide', '宽屏（1280px）']] },
+    ],
+  },
+  {
+    title: '页脚与 SEO',
+    desc: '页脚版权、联系方式与搜索引擎关键词。',
+    fields: [
+      { key: 'footer_text', label: '页脚版权文字' },
+      { key: 'contact', label: '联系方式' },
+      { key: 'icp', label: '备案号', placeholder: '可选' },
+      { key: 'seo_keywords', label: 'SEO 关键词 / 描述', type: 'textarea', rows: 2 },
+    ],
+  },
+]
 
 // ---------- Admin form pages ----------
 function PostFormPage({ settings, user, post }: { settings: Record<string, string>; user: User | null; post: Post | null }) {
@@ -798,6 +1076,7 @@ function PostFormPage({ settings, user, post }: { settings: Record<string, strin
             <option value="published" selected={post?.status === 'published'}>发布</option>
           </select>
         </label>
+        <label class="check-label"><input type="checkbox" name="pinned" value="1" checked={!!post?.pinned} /> 置顶这篇文章（排在首页和博客列表最前）</label>
         <button class="btn" type="submit">保存</button>
       </form>
     </Layout>

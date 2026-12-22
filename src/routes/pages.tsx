@@ -24,15 +24,15 @@ export function registerPages(app: Hono<AppEnv>): void {
     const settings = await getSettings(db)
     const user = c.get('user')
     const { results: posts } = await db
-      .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY published_at DESC, id DESC LIMIT 4")
+      .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY pinned DESC, published_at DESC, id DESC LIMIT 4")
       .all<Post>()
     const { results: products } = await db
       .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC LIMIT 6")
       .all<Product>()
     return c.html(
-      <Layout settings={settings} user={user} active="home">
+      <Layout settings={settings} user={user} active="home" seo={{ path: '/', description: settings.hero_desc }}>
         <section class="hero">
-          <span class="pill">逆行者AI · 博客 + 积分商城</span>
+          <span class="pill">{settings.hero_badge || '逆行者AI · 博客 + 积分商城'}</span>
           <h1>{settings.hero_title}</h1>
           <p class="hero-desc">{settings.hero_desc}</p>
           <div class="hero-actions">
@@ -83,14 +83,14 @@ export function registerPages(app: Hono<AppEnv>): void {
     const tag = c.req.query('tag')?.trim() || ''
     const { results: posts } = tag
       ? await db
-          .prepare("SELECT * FROM posts WHERE status = 'published' AND (',' || tags || ',') LIKE ? ORDER BY published_at DESC, id DESC")
+          .prepare("SELECT * FROM posts WHERE status = 'published' AND (',' || tags || ',') LIKE ? ORDER BY pinned DESC, published_at DESC, id DESC")
           .bind(`%${tag}%`)
           .all<Post>()
       : await db
-          .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY published_at DESC, id DESC")
+          .prepare("SELECT * FROM posts WHERE status = 'published' ORDER BY pinned DESC, published_at DESC, id DESC")
           .all<Post>()
     return c.html(
-      <Layout title={tag ? `标签：${tag}` : '博客'} settings={settings} user={c.get('user')} active="blog">
+      <Layout title={tag ? `标签：${tag}` : '博客'} settings={settings} user={c.get('user')} active="blog" seo={{ path: tag ? `/blog?tag=${encodeURIComponent(tag)}` : '/blog', description: tag ? `标签 #${tag} 下的全部文章` : undefined }}>
         <div class="page-head">
           <h1>博客</h1>
           <p class="muted">AI 实战、工具折腾与思考记录。</p>
@@ -125,13 +125,20 @@ export function registerPages(app: Hono<AppEnv>): void {
     const tags = parseTags(post.tags || '')
     const html = renderMarkdown(post.content || '')
     return c.html(
-      <Layout title={post.title} settings={settings} user={c.get('user')} active="blog">
+      <Layout
+        title={post.title}
+        settings={settings}
+        user={c.get('user')}
+        active="blog"
+        seo={{ path: `/blog/${encodeURIComponent(post.slug)}`, description: post.excerpt || truncate(plainText(post.content || ''), 120), image: post.cover || undefined, type: 'article' }}
+      >
         <article class="article">
           <a class="back" href="/blog">← 返回博客</a>
           <h1>{post.title}</h1>
           <div class="meta">
             <span>{fmtDate(post.published_at || post.created_at)}</span>
             <span>· 阅读 {post.views + 1}</span>
+            {post.pinned ? <span class="badge ok">置顶</span> : null}
             {tags.map((t) => (
               <a class="tag" href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
             ))}
@@ -158,7 +165,7 @@ export function registerPages(app: Hono<AppEnv>): void {
       .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC")
       .all<Product>()
     return c.html(
-      <Layout title="积分商城" settings={settings} user={c.get('user')} active="shop">
+      <Layout title="积分商城" settings={settings} user={c.get('user')} active="shop" seo={{ path: '/shop', description: settings.shop_intro }}>
         <div class="page-head">
           <h1>积分商城</h1>
           <p class="muted">{settings.shop_intro}</p>
@@ -190,7 +197,7 @@ export function registerPages(app: Hono<AppEnv>): void {
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const descHtml = renderMarkdown(product.description || '')
     return c.html(
-      <Layout title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err}>
+      <Layout title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined }}>
         <a class="back" href="/shop">← 返回商城</a>
         <div class="detail-grid">
           <div class="detail-cover">
@@ -494,6 +501,7 @@ function PostCard({ post }: { post: Post }) {
   return (
     <a class="post-card" href={`/blog/${encodeURIComponent(post.slug)}`}>
       <div class="card-cover">
+        {post.pinned ? <span class="card-pin">置顶</span> : null}
         {post.cover ? <img src={post.cover} alt={post.title} loading="lazy" /> : <div class="cover-pattern" />}
       </div>
       <div class="card-body">

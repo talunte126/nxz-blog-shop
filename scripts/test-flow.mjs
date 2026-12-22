@@ -1,5 +1,6 @@
 // End-to-end flow test against the Node preview server (same Worker source).
 // Run: node scripts/test-flow.mjs
+import { readFileSync } from 'node:fs'
 import { startServer } from './node-server.mjs'
 
 const results = []
@@ -226,6 +227,61 @@ try {
   check(r.text.includes('逆行者AI博客') && r.text.includes('限时活动'), '站点设置在前台生效')
   r = await admin.req('/admin/settings', { method: 'POST', form: { site_name: 'x' }, headers: { origin: 'https://evil.example' } })
   check(r.status === 403, '跨站 Origin 的 POST 被拒绝 403')
+
+  // 12b. 后台增强：文章置顶 / 发布切换 / 筛选搜索
+  const firstPost = db.prepare("SELECT id FROM posts WHERE slug='first-post'").get()
+  const draftPost = db.prepare("SELECT id FROM posts WHERE title='草稿文章'").get()
+  r = await admin.req(`/admin/posts/${firstPost.id}/pin`, { method: 'POST', form: { back: '/admin/posts?status=published' } })
+  check(r.status === 302 && r.location.startsWith('/admin/posts?status=published'), '文章置顶后返回原筛选列表')
+  check(db.prepare('SELECT pinned FROM posts WHERE id=?').get(firstPost.id).pinned === 1, '文章置顶字段已写入')
+  r = await anon.req('/blog')
+  check(r.text.includes('card-pin') && r.text.includes('置顶'), '博客列表展示置顶标记')
+  r = await admin.req(`/admin/posts/${firstPost.id}/pin`, { method: 'POST', form: { back: '/admin/posts' } })
+  check(db.prepare('SELECT pinned FROM posts WHERE id=?').get(firstPost.id).pinned === 0, '再次点击取消置顶')
+  r = await admin.req(`/admin/posts/${draftPost.id}/status`, { method: 'POST', form: { status: 'published', back: '/admin/posts' } })
+  check(r.status === 302 && db.prepare('SELECT status FROM posts WHERE id=?').get(draftPost.id).status === 'published', '草稿一键发布成功')
+  r = await admin.req(`/admin/posts/${draftPost.id}/status`, { method: 'POST', form: { status: 'draft', back: '/admin/posts' } })
+  check(db.prepare('SELECT status FROM posts WHERE id=?').get(draftPost.id).status === 'draft', '已发布文章可转回草稿')
+  r = await admin.req('/admin/posts?status=draft')
+  check(r.status === 200 && r.text.includes('草稿文章') && r.text.includes('已发布'), '文章管理按状态筛选 + 标签页计数')
+  r = await admin.req('/admin/posts?q=' + encodeURIComponent('草稿'))
+  check(r.text.includes('草稿文章') && !r.text.includes('第一篇测试文章'), '文章管理关键词搜索生效')
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { id: String(firstPost.id), title: 'AI 实战：第一篇测试文章', slug: 'first-post', content: '正文', tags: 'AI', status: 'published', pinned: '1' } })
+  check(db.prepare('SELECT pinned FROM posts WHERE id=?').get(firstPost.id).pinned === 1, '编辑页勾选置顶可保存')
+  await admin.req(`/admin/posts/${firstPost.id}/pin`, { method: 'POST', form: { back: '/admin/posts' } })
+
+  // 12c. 商品管理：上下架 / 筛选搜索 / 卡密导出
+  const prodX = db.prepare("SELECT id FROM products WHERE title='AI 提示词大礼包'").get()
+  r = await admin.req(`/admin/products/${prodX.id}/status`, { method: 'POST', form: { status: 'hidden', back: '/admin/products' } })
+  check(r.status === 302 && db.prepare('SELECT status FROM products WHERE id=?').get(prodX.id).status === 'hidden', '商品一键下架成功')
+  r = await anon.req('/shop')
+  check(!r.text.includes('AI 提示词大礼包'), '下架商品不在商城前台展示')
+  r = await admin.req('/admin/products?status=hidden')
+  check(r.text.includes('AI 提示词大礼包') && r.text.includes('已售罄'), '商品管理按状态筛选 + 计数')
+  r = await admin.req('/admin/products?q=' + encodeURIComponent('提示词'))
+  check(r.text.includes('AI 提示词大礼包') && !r.text.includes('固定内容商品'), '商品管理关键词搜索生效')
+  r = await admin.req(`/admin/products/${prodX.id}/status`, { method: 'POST', form: { status: 'active', back: '/admin/products' } })
+  check(db.prepare('SELECT status FROM products WHERE id=?').get(prodX.id).status === 'active', '商品重新上架成功')
+  r = await admin.req(`/admin/products/${prodX.id}/cards/export.csv`)
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('text/csv') && r.text.includes('卡密内容,状态') && r.text.includes('CARD-000'), '卡密 CSV 导出正常')
+  r = await admin.req(`/admin/products/${prodX.id}/cards`)
+  check(r.text.includes('已售') && r.text.includes('导出全部卡密 CSV'), '卡密页展示库存汇总与导出入口')
+
+  // 12d. 主题外观设置：深浅色 / 强调色 / 布局宽度 / 品牌字标 / SEO
+  r = await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'dark', accent_preset: 'blue', layout_width: 'wide', logo_mark: '行', hero_badge: '逆行者的博客与小店', site_url: 'https://shop.example.com' } })
+  check(r.status === 302 && r.location.startsWith('/admin/settings?ok='), '主题外观设置保存成功')
+  r = await anon.req('/')
+  check(r.text.includes('data-theme="dark"') && r.text.includes('data-accent="blue"') && r.text.includes('data-width="wide"'), '主题模式/强调色/布局宽度在前台生效')
+  check(r.text.includes('>行</span>') && r.text.includes('逆行者的博客与小店'), 'Logo 字标与首页标签生效')
+  check(r.text.includes('rel="canonical" href="https://shop.example.com/"'), '站点地址生成 canonical 链接')
+  check(r.text.includes('data-theme-toggle'), '导航栏有主题切换按钮')
+  const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8')
+  check(css.includes('html[data-theme="dark"]') && css.includes('html[data-accent="blue"]') && css.includes('data-width="wide"'), '样式表包含暗色/强调色/宽屏规则')
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && r.text.includes('主题外观') && r.text.includes('默认主题模式') && r.text.includes('强调色'), '站点设置页包含分组与主题选项')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'hacker', accent_preset: 'blue' } })
+  check(db.prepare("SELECT value FROM settings WHERE key='theme_mode'").get().value === 'dark', '非法主题值被忽略（不覆盖原值）')
+  await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'light', accent_preset: 'orange', layout_width: 'standard', logo_mark: '逆', hero_badge: '逆行者AI · 博客 + 积分商城', site_url: '' } })
 
   // 13. Logout
   r = await user.req('/logout', { method: 'POST' })
