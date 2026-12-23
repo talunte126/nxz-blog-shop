@@ -6,6 +6,7 @@ import { getSettings, nowIso, randomString, str } from './lib/core'
 import { hashPassword, getSessionUser, sessionToken, originOk, SESSION_COOKIE } from './lib/auth'
 import { Layout, noticeFrom, withMsg } from './lib/layout'
 import { cacheVersion, runMaintenance } from './lib/ops'
+import { ASSET_VERSION } from './lib/asset-version'
 import { registerPages } from './routes/pages'
 import { registerAdmin } from './routes/admin'
 import { registerMcp } from './routes/mcp'
@@ -69,7 +70,8 @@ app.use('*', async (c, next) => {
   try {
     // 缓存 key 必须带上查询串（?tag= / ?category= / ?page= / ?cat= 等），否则不同筛选会互相串页
     const qs = url.search ? `${url.search}&` : '?'
-    key = new Request(`https://nxz-cache.internal${url.pathname}${qs}v=${encodeURIComponent(await cacheVersion(c.env.DB))}`, { method: 'GET' })
+    // key 里同时带内容版本与静态资源版本：部署新代码/新样式后旧 HTML 缓存自然失效，不必手动清缓存
+    key = new Request(`https://nxz-cache.internal${url.pathname}${qs}v=${encodeURIComponent(await cacheVersion(c.env.DB))}&a=${ASSET_VERSION}`, { method: 'GET' })
     const hit = await cacheStore.match(key)
     if (hit) {
       const body = (await hit.text()).replaceAll(NONCE_PLACEHOLDER, nonce)

@@ -20,6 +20,6 @@ for (const f of readdirSync(dir)) {
 }
 writeFileSync(
   join(root, 'src/lib/asset-version.ts'),
-  `// 由 scripts/stamp-assets.mjs 生成，请勿手改。\n// 修改 public/style.css 或 public/app.js 后重新运行：node scripts/stamp-assets.mjs\nexport const STYLE_ASSET = '/assets/${cssName}'\nexport const APP_ASSET = '/assets/${jsName}'\n`,
+  `// 由 scripts/stamp-assets.mjs 生成，请勿手改。\n// 修改 public/style.css 或 public/app.js 后重新运行：node scripts/stamp-assets.mjs\nexport const STYLE_ASSET = '/assets/${cssName}'\nexport const APP_ASSET = '/assets/${jsName}'\n/** 资源版本：页面边缘缓存 key 带上它，重新构建后旧 HTML 缓存自动失效 */\nexport const ASSET_VERSION = '${cssHash}-${jsHash}'\n`,
 )
 console.log(`stamped: ${cssName} ${jsName}`)

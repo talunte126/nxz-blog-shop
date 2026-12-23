@@ -132,7 +132,7 @@ npm run dev                 # http://127.0.0.1:8787
 ## 静态资源与缓存
 
 - `public/style.css` / `public/app.js` 是源文件；`npm run stamp` 会把它们复制成 `public/assets/style.<hash>.css`、`app.<hash>.js` 并生成 `src/lib/asset-version.ts`，页面只引用带指纹的地址（`/assets/*` 为 `immutable` 一年强缓存）。
-- **改了样式或脚本后、部署前请运行 `npm run stamp`**（`npm run deploy` 与 CI 已自动执行）。
+- **改了样式或脚本后、部署前请运行 `npm run stamp`**（`npm run deploy` 与 CI 已自动执行）；匿名页面的边缘缓存 key 带上了资源版本，重新构建后旧 HTML 缓存自动失效。
 - 样式/脚本在本地 Node 预览与线上都会按 `Accept-Encoding` 返回 br/gzip；等宽字体 JetBrains Mono 只用于 `code / pre / 代码块` 等元素，正文页面不会额外下载。
 
 如果本机 `workerd` 无法启动（部分 Windows 环境会栈溢出崩溃），可以用 Node 预览：
