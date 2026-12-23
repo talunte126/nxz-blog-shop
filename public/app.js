@@ -3,6 +3,7 @@ document.addEventListener('click', function (e) {
   var btn = e.target.closest('.copy-btn');
   if (btn) {
     var text = btn.getAttribute('data-copy') || '';
+    if (text.charAt(0) === '/' && text.charAt(1) !== '/') text = window.location.origin + text;
     var done = function () {
       var old = btn.textContent;
       btn.textContent = '已复制';
@@ -104,6 +105,116 @@ document.addEventListener('submit', function (e) {
       input.value = '';
     }
   });
+})();
+
+// Image library (admin → 图片): multi-file upload + drag & drop onto the dropzone.
+(function () {
+  async function uploadOne(file) {
+    var fd = new FormData();
+    fd.append('file', file);
+    var res = await fetch('/admin/upload', { method: 'POST', body: fd });
+    var data = null;
+    try { data = await res.json(); } catch (err) {}
+    if (!res.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || '上传失败（HTTP ' + res.status + '）');
+    }
+    return data;
+  }
+
+  async function uploadMany(files, statusEl) {
+    var ok = 0;
+    var fails = [];
+    for (var i = 0; i < files.length; i++) {
+      if (statusEl) {
+        statusEl.hidden = false;
+        statusEl.classList.remove('err');
+        statusEl.textContent = '正在上传 ' + (i + 1) + ' / ' + files.length + '：' + files[i].name;
+      }
+      try {
+        await uploadOne(files[i]);
+        ok++;
+      } catch (err) {
+        fails.push(files[i].name + '（' + ((err && err.message) || '失败') + '）');
+      }
+    }
+    if (statusEl) {
+      statusEl.textContent = '上传完成：成功 ' + ok + ' 张' + (fails.length ? '，失败 ' + fails.length + ' 张：' + fails.join('；') : '');
+      if (fails.length) statusEl.classList.add('err');
+      else statusEl.textContent += '，正在刷新…';
+    }
+    if (ok > 0) setTimeout(function () { window.location.reload(); }, 700);
+  }
+
+  function imageFiles(list) {
+    return Array.prototype.slice.call(list || []).filter(function (f) { return /^image\//.test(f.type); });
+  }
+
+  document.addEventListener('change', function (e) {
+    var input = e.target;
+    if (!input || !input.matches || !input.matches('input[type="file"][data-multi-upload]')) return;
+    var files = Array.prototype.slice.call(input.files || []);
+    if (!files.length) return;
+    uploadMany(files, document.querySelector('[data-upload-status]'));
+    input.value = '';
+  });
+
+  document.addEventListener('dragover', function (e) {
+    var zone = e.target.closest && e.target.closest('[data-dropzone]');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.add('dragover');
+  });
+  document.addEventListener('dragleave', function (e) {
+    var zone = e.target.closest && e.target.closest('[data-dropzone]');
+    if (zone) zone.classList.remove('dragover');
+  });
+  document.addEventListener('drop', function (e) {
+    var zone = e.target.closest && e.target.closest('[data-dropzone]');
+    if (!zone) return;
+    e.preventDefault();
+    zone.classList.remove('dragover');
+    var files = imageFiles(e.dataTransfer && e.dataTransfer.files);
+    if (files.length) uploadMany(files, document.querySelector('[data-upload-status]'));
+    else {
+      var statusEl = document.querySelector('[data-upload-status]');
+      if (statusEl) { statusEl.hidden = false; statusEl.classList.add('err'); statusEl.textContent = '只支持 JPG / PNG / WebP / GIF / AVIF 图片'; }
+    }
+  });
+})();
+
+// Back-to-top button.
+(function () {
+  var btn = document.querySelector('[data-to-top]');
+  if (!btn) return;
+  function update() {
+    if (window.scrollY > 420) btn.classList.add('show');
+    else btn.classList.remove('show');
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  update();
+  btn.addEventListener('click', function () {
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (err) { window.scrollTo(0, 0); }
+  });
+})();
+
+// Reading progress bar on article pages.
+(function () {
+  var article = document.querySelector('.article');
+  if (!article) return;
+  var bar = document.createElement('div');
+  bar.className = 'read-progress';
+  bar.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(bar);
+  function update() {
+    var rect = article.getBoundingClientRect();
+    var total = rect.height - window.innerHeight;
+    if (total <= 120) { bar.style.width = '0'; return; }
+    var p = Math.min(1, Math.max(0, -rect.top / total));
+    bar.style.width = (p * 100).toFixed(1) + '%';
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  update();
 })();
 
 function fallbackCopy(text, cb) {

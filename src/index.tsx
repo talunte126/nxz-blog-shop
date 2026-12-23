@@ -90,8 +90,16 @@ app.notFound(async (c) => {
     <Layout title="页面不存在" settings={settings} user={c.get('user')}>
       <div class="empty-state">
         <h1>404</h1>
-        <p class="muted">页面不存在或已被移除。</p>
-        <a class="btn" href="/">回首页</a>
+        <p class="muted">这个页面不存在，或者已经被删掉了。</p>
+        <form method="get" action="/search" class="search-box" role="search">
+          <input type="text" name="q" placeholder="搜文章或商品…" aria-label="搜索关键词" />
+          <button class="btn" type="submit">搜索</button>
+        </form>
+        <div class="cat-bar">
+          <a class="cat-chip" href="/">回首页</a>
+          <a class="cat-chip" href="/blog">去博客</a>
+          <a class="cat-chip" href="/shop">去积分商城</a>
+        </div>
       </div>
     </Layout>,
     404,

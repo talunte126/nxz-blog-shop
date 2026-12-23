@@ -30,6 +30,7 @@ const ADMIN_TABS: Array<{ key: string; label: string; href: string }> = [
   { key: 'posts', label: '文章', href: '/admin/posts' },
   { key: 'categories', label: '分类', href: '/admin/categories' },
   { key: 'products', label: '商品', href: '/admin/products' },
+  { key: 'images', label: '图片', href: '/admin/images' },
   { key: 'codes', label: '兑换码', href: '/admin/codes' },
   { key: 'orders', label: '订单', href: '/admin/orders' },
   { key: 'users', label: '用户', href: '/admin/users' },
@@ -120,6 +121,76 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       return c.json({ ok: false, error: `上传到 R2 失败：${e instanceof Error ? e.message : String(e)}` }, 500)
     }
     return c.json({ ok: true, url: `/${key}`, key, size: blob.size, type: mime })
+  })
+
+  // ---------- Image library (Cloudflare R2) ----------
+  app.get('/admin/images', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const bucket = c.env.IMAGES
+    const monthRaw = c.req.query('month') || ''
+    const month = /^\d{4}-\d{2}$/.test(monthRaw) ? monthRaw : ''
+    const cursor = c.req.query('cursor') || ''
+    type ImgItem = { key: string; name: string; url: string; size: number; uploaded: string }
+    let items: ImgItem[] = []
+    let cursorNext = ''
+    let months: Array<{ key: string; count: number }> = []
+    let totalCount = 0
+    let totalSize = 0
+    let truncatedAll = false
+    if (bucket) {
+      const all = await bucket.list({ prefix: 'img/', limit: 1000 })
+      truncatedAll = !!all.truncated
+      const monthCount = new Map<string, number>()
+      for (const o of all.objects ?? []) {
+        totalCount++
+        totalSize += Number(o.size || 0)
+        const m = o.key.split('/').slice(1, 3).join('-')
+        if (/^\d{4}-\d{2}$/.test(m)) monthCount.set(m, (monthCount.get(m) || 0) + 1)
+      }
+      months = [...monthCount.entries()].map(([key, count]) => ({ key, count })).sort((a, b) => b.key.localeCompare(a.key))
+      const prefix = month ? `img/${month.replace('-', '/')}/` : 'img/'
+      const page = await bucket.list({ prefix, limit: 60, cursor: cursor || undefined })
+      cursorNext = page.truncated ? page.cursor || '' : ''
+      items = (page.objects ?? []).map((o) => ({
+        key: o.key,
+        name: o.key.split('/').pop() || o.key,
+        url: `/${o.key}`,
+        size: Number(o.size || 0),
+        uploaded: o.uploaded instanceof Date ? o.uploaded.toISOString() : String(o.uploaded || ''),
+      }))
+    }
+    return c.html(
+      <ImagesPage
+        settings={settings}
+        user={c.get('user')}
+        items={items}
+        months={months}
+        month={month}
+        cursor={cursor}
+        cursorNext={cursorNext}
+        totalCount={totalCount}
+        totalSize={totalSize}
+        truncatedAll={truncatedAll}
+        bucketReady={!!bucket}
+        ok={ok}
+        err={err}
+      />,
+    )
+  })
+
+  app.post('/admin/images/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const bucket = c.env.IMAGES
+    const form = await c.req.parseBody()
+    const key = str(form.key)
+    const back = str(form.back)
+    const safeBack = back.startsWith('/admin/images') && !back.startsWith('//') ? back : '/admin/images'
+    if (!bucket) return c.redirect(withMsg(safeBack, 'err', '图片存储未启用'))
+    if (!/^img\/[A-Za-z0-9/_.-]+$/.test(key) || key.includes('..')) return c.redirect(withMsg(safeBack, 'err', '图片路径不合法'))
+    await bucket.delete(key)
+    return c.redirect(withMsg(safeBack, 'ok', '图片已删除'))
   })
 
   // ---------- Dashboard ----------
@@ -1413,6 +1484,119 @@ function KeysPage({ settings, user, keys, newKey }: { settings: Record<string, s
         <h2>MCP 工具一览</h2>
         <p class="muted small">工具：<code>list_posts</code> / <code>get_post</code> / <code>create_post</code> / <code>update_post</code> / <code>delete_post</code> / <code>list_categories</code> / <code>create_category</code> / <code>list_products</code> / <code>create_product</code> / <code>update_product</code> / <code>add_product_cards</code> / <code>list_orders</code> / <code>list_redeem_batches</code> / <code>generate_redeem_codes</code> / <code>get_stats</code></p>
       </section>
+    </Layout>
+  )
+}
+
+function fmtSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+interface ImagesPageProps {
+  settings: Record<string, string>
+  user: User | null
+  items: Array<{ key: string; name: string; url: string; size: number; uploaded: string }>
+  months: Array<{ key: string; count: number }>
+  month: string
+  cursor: string
+  cursorNext: string
+  totalCount: number
+  totalSize: number
+  truncatedAll: boolean
+  bucketReady: boolean
+  ok?: string
+  err?: string
+}
+
+function ImagesPage(props: ImagesPageProps) {
+  const { settings, user, items, months, month, cursor, cursorNext, totalCount, totalSize, truncatedAll, bucketReady, ok, err } = props
+  const base = (settings.site_url || '').replace(/\/+$/, '')
+  const pageLink = (p: { month?: string; cursor?: string }) => {
+    const sp = new URLSearchParams()
+    if (p.month) sp.set('month', p.month)
+    if (p.cursor) sp.set('cursor', p.cursor)
+    const qs = sp.toString()
+    return `/admin/images${qs ? `?${qs}` : ''}`
+  }
+  const back = pageLink({ month, cursor })
+  const monthLabel = (m: string) => `${m.slice(0, 4)} 年 ${Number(m.slice(5, 7))} 月`
+  return (
+    <Layout title="图片管理" settings={settings} user={user} active="admin" ok={ok} err={err}>
+      <div class="page-head row-between">
+        <div>
+          <h1>图片管理</h1>
+          <p class="muted">
+            存于 Cloudflare R2 的全部上传图片：{totalCount}{truncatedAll ? '+' : ''} 张 · 合计 {fmtSize(totalSize)}。文章封面、正文插图、商品封面都从这里取。
+          </p>
+        </div>
+        {bucketReady ? (
+          <label class="btn upload-btn">
+            上传图片
+            <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple data-multi-upload hidden />
+          </label>
+        ) : null}
+      </div>
+      <AdminNav tab="images" />
+      {!bucketReady ? (
+        <p class="empty">图片存储未启用：请确认 Cloudflare R2 已开通并绑定 IMAGES 存储桶。</p>
+      ) : (
+        <>
+          <div class="img-toolbar">
+            <div class="cat-bar img-months">
+              <a class={`cat-chip ${!month ? 'active' : ''}`} href="/admin/images">全部 <span class="count">{totalCount}</span></a>
+              {months.map((m) => (
+                <a class={`cat-chip ${month === m.key ? 'active' : ''}`} href={pageLink({ month: m.key })}>{monthLabel(m.key)} <span class="count">{m.count}</span></a>
+              ))}
+            </div>
+            <div class="img-drop" data-dropzone>
+              <span>把图片拖到这里也能上传</span>
+              <span class="muted small">JPG / PNG / WebP / GIF / AVIF · 单张 ≤ 5MB</span>
+            </div>
+            <p class="upload-status muted small" data-upload-status hidden />
+          </div>
+          {items.length === 0 ? (
+            <div class="img-empty">
+              <span class="img-empty-mark" aria-hidden="true">+</span>
+              <strong>{month ? '这个月份还没有图片' : '还没有上传过图片'}</strong>
+              <p class="muted small">点击右上角「上传图片」，或在发文 / 编辑商品时直接上传封面与插图。</p>
+            </div>
+          ) : (
+            <div class="img-grid">
+              {items.map((it) => {
+                const copyUrl = base ? `${base}${it.url}` : it.url
+                return (
+                  <figure class="img-card">
+                    <a class="img-thumb" href={it.url} target="_blank" rel="noopener" title="在新窗口打开原图">
+                      <img src={it.url} alt={it.name} loading="lazy" />
+                    </a>
+                    <figcaption class="img-meta">
+                      <span class="img-name" title={it.key}>{it.name}</span>
+                      <span class="img-sub muted small">{fmtSize(it.size)} · {fmtDate(it.uploaded)}</span>
+                      <div class="img-actions">
+                        <button type="button" class="btn btn-sm ghost copy-btn" data-copy={copyUrl}>复制链接</button>
+                        <form method="post" action="/admin/images/delete" class="inline-form" data-confirm="确定删除这张图片？已在文章或商品里引用的地方会裂图。">
+                          <input type="hidden" name="key" value={it.key} />
+                          <input type="hidden" name="back" value={back} />
+                          <button class="btn btn-sm danger" type="submit">删除</button>
+                        </form>
+                      </div>
+                    </figcaption>
+                  </figure>
+                )
+              })}
+            </div>
+          )}
+          {cursorNext || cursor ? (
+            <div class="pager">
+              {cursor ? <a class="btn ghost btn-sm" href={pageLink({ month })}>← 第一页</a> : null}
+              {cursorNext ? <a class="btn ghost btn-sm" href={pageLink({ month, cursor: cursorNext })}>下一页 →</a> : null}
+            </div>
+          ) : null}
+        </>
+      )}
     </Layout>
   )
 }

@@ -47,36 +47,138 @@ export function registerPages(app: Hono<AppEnv>): void {
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM posts p LEFT JOIN categories c ON c.id = p.category_id
          WHERE p.status = 'published'
-         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 4`,
+         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 5`,
       )
       .all<Post>()
     const { results: products } = await db
       .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC LIMIT 6")
       .all<Product>()
+    const { results: cats } = await db
+      .prepare(
+        `SELECT c.*, (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.status = 'published') AS post_count
+         FROM categories c ORDER BY c.sort DESC, c.id ASC`,
+      )
+      .all<Category & { post_count: number }>()
+    const countOf = async (sql: string) => (await db.prepare(sql).first<{ n: number }>())?.n ?? 0
+    const stats = {
+      posts: await countOf("SELECT COUNT(*) AS n FROM posts WHERE status = 'published'"),
+      products: await countOf("SELECT COUNT(*) AS n FROM products WHERE status = 'active'"),
+      orders: await countOf('SELECT COUNT(*) AS n FROM orders'),
+    }
+    const allPosts = posts ?? []
+    const [featured, ...restPosts] = allPosts
+    const categories = (cats ?? []).filter((ct) => (ct.post_count || 0) > 0)
     return c.html(
       <Layout settings={settings} user={user} active="home" seo={{ path: '/', description: settings.hero_desc }}>
-        <section class="hero">
-          <span class="pill">{settings.hero_badge || '逆行者AI · 博客 + 积分商城'}</span>
-          <h1>{settings.hero_title}</h1>
-          <p class="hero-desc">{settings.hero_desc}</p>
-          <div class="hero-actions">
-            <a class="btn" href="/shop">逛积分商城</a>
-            <a class="btn ghost" href="/blog">读博客文章</a>
+        <section class="home-hero">
+          <div class="hero-copy">
+            <span class="eyebrow">{settings.hero_badge || '逆行者AI · 博客 + 积分商城'}</span>
+            <h1 class="hero-title">{settings.hero_title}</h1>
+            <p class="hero-desc">{settings.hero_desc}</p>
+            <div class="hero-actions">
+              <a class="btn btn-lg" href="/shop">逛积分商城 <span aria-hidden="true">→</span></a>
+              <a class="btn ghost btn-lg" href="/blog">读博客文章</a>
+            </div>
+            <dl class="hero-stats">
+              <div>
+                <dt>实战文章</dt>
+                <dd>{stats.posts}</dd>
+              </div>
+              <div>
+                <dt>积分好物</dt>
+                <dd>{stats.products}</dd>
+              </div>
+              <div>
+                <dt>已兑换</dt>
+                <dd>{stats.orders}</dd>
+              </div>
+            </dl>
           </div>
+          <aside class="hero-ticket" aria-label="积分玩法示意">
+            <div class="ticket">
+              <div class="ticket-head">
+                <span class="ticket-kicker">积分兑换券</span>
+                <span class="ticket-serial">NO.{String(stats.orders + 1).padStart(4, '0')}</span>
+              </div>
+              <div class="ticket-body">
+                <div class="ticket-words">
+                  <span>读文章</span>
+                  <span>攒积分</span>
+                  <span class="accent">换好物</span>
+                </div>
+                <div class="ticket-barcode" aria-hidden="true" />
+              </div>
+              <div class="ticket-perf" aria-hidden="true" />
+              <div class="ticket-stub">
+                <span>兑换码</span>
+                <span>积分到账</span>
+                <span>自动发卡</span>
+              </div>
+            </div>
+            <p class="ticket-note muted small">不接支付 · 兑换码充值 · 卡密自动发货</p>
+          </aside>
         </section>
+
+        <ol class="flow" aria-label="积分怎么用">
+          <li>
+            <span class="flow-no">01</span>
+            <div>
+              <strong>拿兑换码</strong>
+              <p class="muted">购买一枚 NZ 开头的兑换码，联系方式见页脚。</p>
+            </div>
+          </li>
+          <li>
+            <span class="flow-no">02</span>
+            <div>
+              <strong>换成积分</strong>
+              <p class="muted">登录后在「个人中心」输入兑换码，积分即时到账。</p>
+            </div>
+          </li>
+          <li>
+            <span class="flow-no">03</span>
+            <div>
+              <strong>换走好物</strong>
+              <p class="muted">在积分商城兑换，卡密或内容自动发到「我的订单」。</p>
+            </div>
+          </li>
+        </ol>
 
         <section class="section">
           <div class="section-head">
             <h2>最新文章</h2>
-            <a class="more" href="/blog">全部文章 →</a>
+            <a class="more" href="/blog">全部 {stats.posts} 篇 →</a>
           </div>
-          {posts.length === 0 ? (
-            <p class="empty">还没有文章，登录管理后台或用 MCP 发布第一篇吧。</p>
-          ) : (
-            <div class="post-grid">
-              {posts.map((p) => (
-                <PostCard post={p} />
+          {categories.length > 0 ? (
+            <nav class="topic-bar" aria-label="文章分类">
+              <span class="topic-label">按主题逛</span>
+              {categories.map((ct) => (
+                <a class="cat-chip" href={`/blog?category=${encodeURIComponent(ct.slug)}`}>
+                  {ct.name} <span class="count">{ct.post_count}</span>
+                </a>
               ))}
+            </nav>
+          ) : null}
+          {!featured ? (
+            <p class="empty">还没有文章。登录管理后台或用 MCP 发布第一篇吧。</p>
+          ) : (
+            <div class={`editorial ${restPosts.length > 0 ? 'has-side' : 'solo'}`}>
+              <FeaturedPost post={featured} />
+              {restPosts.length > 0 ? (
+                <ul class="post-index">
+                  {restPosts.map((p) => (
+                    <li>
+                      <a href={`/blog/${encodeURIComponent(p.slug)}`}>
+                        <span class="post-index-date">{fmtDate(p.published_at || p.created_at)}</span>
+                        <span class="post-index-main">
+                          <strong>{p.title}</strong>
+                          <span class="muted small">{p.category_name || '未分类'}{p.pinned ? ' · 置顶' : ''}</span>
+                        </span>
+                        <span class="post-index-arrow" aria-hidden="true">→</span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
           )}
         </section>
@@ -87,7 +189,13 @@ export function registerPages(app: Hono<AppEnv>): void {
             <a class="more" href="/shop">进入商城 →</a>
           </div>
           {products.length === 0 ? (
-            <p class="empty">商城正在上架中。</p>
+            <div class="shop-empty">
+              <div>
+                <strong>好物正在上架</strong>
+                <p class="muted small">商品还没上架。先去博客读两篇，过几天再来逛。</p>
+              </div>
+              <a class="btn ghost" href="/blog">去读文章 →</a>
+            </div>
           ) : (
             <div class="product-grid">
               {products.map((p) => (
@@ -96,9 +204,179 @@ export function registerPages(app: Hono<AppEnv>): void {
             </div>
           )}
         </section>
+
+        <section class="contact-strip">
+          <div class="contact-copy">
+            <span class="contact-kicker">想要积分？</span>
+            <h2>先拿一枚兑换码</h2>
+            <p>每枚兑换码对应一笔积分。充值到账后，就能在积分商城兑换好物。</p>
+          </div>
+          <div class="contact-actions">
+            {settings.contact ? <code class="contact-line">{settings.contact}</code> : null}
+            {settings.contact ? (
+              <button type="button" class="btn ghost copy-btn" data-copy={settings.contact}>复制联系方式</button>
+            ) : null}
+            <a class="btn" href={user ? '/me' : '/register'}>{user ? '去兑换积分 →' : '注册后兑换 →'}</a>
+          </div>
+        </section>
       </Layout>,
     )
   })
+
+  // ---------- Search ----------
+  app.get('/search', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const q = (c.req.query('q') || '').trim().slice(0, 60)
+    let posts: Post[] = []
+    let products: Product[] = []
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`
+      const { results: pr } = await db
+        .prepare(
+          `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+           FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+           WHERE p.status = 'published'
+             AND (p.title LIKE ? ESCAPE '\\' OR p.excerpt LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\' OR p.tags LIKE ? ESCAPE '\\' OR COALESCE(c.name, '') LIKE ? ESCAPE '\\')
+           ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 20`,
+        )
+        .bind(like, like, like, like, like)
+        .all<Post>()
+      posts = pr ?? []
+      const { results: pd } = await db
+        .prepare(
+          `SELECT * FROM products WHERE status = 'active'
+             AND (title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')
+           ORDER BY sort DESC, id DESC LIMIT 12`,
+        )
+        .bind(like, like, like)
+        .all<Product>()
+      products = pd ?? []
+    }
+    const total = posts.length + products.length
+    return c.html(
+      <Layout title={q ? `搜索：${q}` : '搜索'} settings={settings} user={c.get('user')} active="search" seo={{ path: q ? `/search?q=${encodeURIComponent(q)}` : '/search', noindex: true }}>
+        <div class="page-head">
+          <h1>搜索</h1>
+          <p class="muted">在文章和商品里找找看。</p>
+        </div>
+        <form method="get" action="/search" class="search-box" role="search">
+          <input type="text" name="q" value={q} placeholder="搜文章标题、标签，或商品名称…" aria-label="搜索关键词" autofocus />
+          <button class="btn" type="submit">搜索</button>
+        </form>
+        {!q ? (
+          <div class="search-hint">
+            <p class="muted">输入关键词开始搜索。也可以直接逛：</p>
+            <div class="cat-bar">
+              <a class="cat-chip" href="/blog">全部文章</a>
+              <a class="cat-chip" href="/shop">积分商城</a>
+              <a class="cat-chip" href="/blog?tag=AI">#AI</a>
+            </div>
+          </div>
+        ) : total === 0 ? (
+          <div class="search-empty">
+            <strong>没找到「{q}」相关的内容</strong>
+            <p class="muted small">换个关键词试试，比如更短一点的词；或者直接去博客与商城逛逛。</p>
+            <div class="cat-bar">
+              <a class="cat-chip" href="/blog">去博客</a>
+              <a class="cat-chip" href="/shop">去商城</a>
+            </div>
+          </div>
+        ) : (
+          <>
+            <p class="search-summary muted small">关键词「{q}」共找到 {total} 条结果</p>
+            {posts.length > 0 ? (
+              <section class="section">
+                <div class="section-head">
+                  <h2>文章 <span class="count">{posts.length}</span></h2>
+                </div>
+                <div class="post-grid">
+                  {posts.map((p) => (
+                    <PostCard post={p} />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+            {products.length > 0 ? (
+              <section class="section">
+                <div class="section-head">
+                  <h2>商品 <span class="count">{products.length}</span></h2>
+                </div>
+                <div class="product-grid">
+                  {products.map((p) => (
+                    <ProductCard product={p} />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </>
+        )}
+      </Layout>,
+    )
+  })
+
+  // ---------- RSS & sitemap ----------
+  app.get('/rss.xml', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { results: posts } = await db
+      .prepare(
+        `SELECT p.*, c.name AS category_name FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.status = 'published' ORDER BY p.published_at DESC, p.id DESC LIMIT 30`,
+      )
+      .all<Post>()
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    const items = (posts ?? [])
+      .map((p) => {
+        const link = `${origin}/blog/${encodeURIComponent(p.slug)}`
+        const desc = p.excerpt || truncate(plainText(p.content || ''), 160)
+        const date = new Date(p.published_at || p.created_at)
+        return [
+          '    <item>',
+          `      <title>${esc(p.title)}</title>`,
+          `      <link>${esc(link)}</link>`,
+          `      <guid isPermaLink="true">${esc(link)}</guid>`,
+          `      <pubDate>${Number.isNaN(date.getTime()) ? new Date().toUTCString() : date.toUTCString()}</pubDate>`,
+          p.category_name ? `      <category>${esc(p.category_name)}</category>` : '',
+          `      <description>${esc(desc)}</description>`,
+          '    </item>',
+        ].filter(Boolean).join('\n')
+      })
+      .join('\n')
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>${esc(settings.site_name || '逆行者AI')}</title>
+    <link>${esc(origin)}/</link>
+    <atom:link href="${esc(origin)}/rss.xml" rel="self" type="application/rss+xml" />
+    <description>${esc(settings.site_subtitle || settings.hero_desc || '')}</description>
+    <language>zh-CN</language>
+    <lastBuildDate>${new Date().toUTCString()}</lastBuildDate>
+${items}
+  </channel>
+</rss>`
+    return c.body(xml, 200, { 'content-type': 'application/rss+xml; charset=utf-8', 'cache-control': 'public, max-age=600' })
+  })
+
+  app.get('/sitemap.xml', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const { results: posts } = await db.prepare("SELECT slug, published_at, updated_at FROM posts WHERE status = 'published' ORDER BY published_at DESC").all<{ slug: string; published_at: string | null; updated_at: string }>()
+    const { results: products } = await db.prepare("SELECT slug, updated_at FROM products WHERE status = 'active' ORDER BY id DESC").all<{ slug: string; updated_at: string }>()
+    const url = (loc: string, lastmod?: string | null) => `  <url><loc>${loc}</loc>${lastmod ? `<lastmod>${lastmod.slice(0, 10)}</lastmod>` : ''}</url>`
+    const rows = [
+      url(`${origin}/`),
+      url(`${origin}/blog`),
+      url(`${origin}/shop`),
+      ...(posts ?? []).map((p) => url(`${origin}/blog/${encodeURIComponent(p.slug)}`, p.published_at || p.updated_at)),
+      ...(products ?? []).map((p) => url(`${origin}/shop/${encodeURIComponent(p.slug)}`, p.updated_at)),
+    ].join('\n')
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${rows}\n</urlset>`
+    return c.body(xml, 200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600' })
+  })
+
 
   // ---------- Blog ----------
   app.get('/blog', async (c) => {
@@ -191,6 +469,27 @@ export function registerPages(app: Hono<AppEnv>): void {
     await db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(post.id).run()
     const tags = parseTags(post.tags || '')
     const html = renderMarkdown(post.content || '')
+    const dateRef = post.published_at || post.created_at
+    const newerRow = await db
+      .prepare("SELECT title, slug FROM posts WHERE status = 'published' AND (published_at > ? OR (published_at = ? AND id > ?)) ORDER BY published_at ASC, id ASC LIMIT 1")
+      .bind(dateRef, dateRef, post.id)
+      .first<{ title: string; slug: string }>()
+    const olderRow = await db
+      .prepare("SELECT title, slug FROM posts WHERE status = 'published' AND (published_at < ? OR (published_at = ? AND id < ?)) ORDER BY published_at DESC, id DESC LIMIT 1")
+      .bind(dateRef, dateRef, post.id)
+      .first<{ title: string; slug: string }>()
+    const firstTag = tags[0] || ''
+    const { results: relatedRows } = await db
+      .prepare(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.status = 'published' AND p.id != ?
+           AND ((? IS NOT NULL AND p.category_id = ?) OR (? != '' AND p.tags LIKE ?))
+         ORDER BY p.published_at DESC, p.id DESC LIMIT 3`,
+      )
+      .bind(post.id, post.category_id ?? null, post.category_id ?? null, firstTag, `%${firstTag}%`)
+      .all<Post>()
+    const related = relatedRows ?? []
     return c.html(
       <Layout
         title={post.title}
@@ -214,6 +513,35 @@ export function registerPages(app: Hono<AppEnv>): void {
           {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} /> : null}
           <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
         </article>
+        {newerRow || olderRow ? (
+          <nav class="post-nav" aria-label="上一篇与下一篇">
+            {newerRow ? (
+              <a class="prev" href={`/blog/${encodeURIComponent(newerRow.slug)}`}>
+                <span class="muted small">← 上一篇</span>
+                <strong>{newerRow.title}</strong>
+              </a>
+            ) : <span />}
+            {olderRow ? (
+              <a class="next" href={`/blog/${encodeURIComponent(olderRow.slug)}`}>
+                <span class="muted small">下一篇 →</span>
+                <strong>{olderRow.title}</strong>
+              </a>
+            ) : null}
+          </nav>
+        ) : null}
+        {related.length > 0 ? (
+          <section class="section related">
+            <div class="section-head">
+              <h2>相关阅读</h2>
+              <a class="more" href="/blog">更多文章 →</a>
+            </div>
+            <div class="post-grid">
+              {related.map((p) => (
+                <PostCard post={p} />
+              ))}
+            </div>
+          </section>
+        ) : null}
         <div class="cta-box">
           <div>
             <strong>觉得有用？</strong>
@@ -290,7 +618,11 @@ export function registerPages(app: Hono<AppEnv>): void {
                 </button>
                 <p class="muted small">
                   当前积分：<strong>{user.points}</strong>
-                  {!soldOut && !affordable ? `（还差 ${product.price_points - user.points} 积分，先去个人中心兑换积分）` : ''}
+                  {!soldOut && !affordable ? (
+                    <>
+                      （还差 {product.price_points - user.points} 积分，<a href="/me">去兑换积分</a>）
+                    </>
+                  ) : null}
                 </p>
               </form>
             ) : (
@@ -563,6 +895,37 @@ export function registerPages(app: Hono<AppEnv>): void {
 }
 
 // ---------- Shared card components ----------
+function FeaturedPost({ post }: { post: Post }) {
+  const tags = parseTags(post.tags || '')
+  const excerpt = post.excerpt || truncate(plainText(post.content || ''), 110)
+  return (
+    <a class="featured" href={`/blog/${encodeURIComponent(post.slug)}`}>
+      <div class="featured-copy">
+        <div class="featured-kicker">
+          {post.pinned ? <span class="badge pin">置顶</span> : null}
+          {post.category_name ? <span class="card-cat">{post.category_name}</span> : null}
+          <span class="muted small">{fmtDate(post.published_at || post.created_at)}</span>
+        </div>
+        <h3>{post.title}</h3>
+        <p>{excerpt}</p>
+        <div class="featured-foot">
+          <span class="tags">{tags.slice(0, 3).map((t) => `#${t}`).join('  ')}</span>
+          <span class="read-more">阅读全文 <span aria-hidden="true">→</span></span>
+        </div>
+      </div>
+      <div class="featured-cover">
+        {post.cover ? (
+          <img src={post.cover} alt={post.title} />
+        ) : (
+          <div class="cover-plate" aria-hidden="true">
+            <span class="cover-plate-mark">{post.category_name || post.title.slice(0, 2)}</span>
+          </div>
+        )}
+      </div>
+    </a>
+  )
+}
+
 function PostCard({ post }: { post: Post }) {
   const tags = parseTags(post.tags || '')
   const excerpt = post.excerpt || truncate(plainText(post.content || ''), 90)

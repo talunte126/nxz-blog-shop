@@ -13,12 +13,16 @@
 - 文章发布 / 草稿、Markdown 正文（GFM 表格、代码块）、封面图、标签筛选、摘要、阅读数
 - 文章分类：后台「分类」管理（增删改、排序、文章数统计），发文可归类；前台博客页分类筛选条与文章分类标签，支持分类 + 标签组合筛选
 - 文章置顶、后台按状态/分类筛选 + 标题/slug/标签/分类名搜索、列表页一键发布/转草稿/置顶与置顶勾选
-- 首页最新文章、博客列表、文章详情、404 页
+- 首页：重构版落地页（票根视觉 + 三步流程 + 分类入口 + 头条文章 + 积分好物 + 联系方式）
+- 文章详情：上一篇 / 下一篇、同分类或同标签的「相关阅读」、阅读进度条
+- 全站搜索 `/search`（同时搜文章标题/摘要/正文/标签/分类与商品）、RSS `/rss.xml`、Sitemap `/sitemap.xml`
+- 404 页（带站内搜索框与快捷入口）、返回顶部按钮
 
 **积分商城**
 - 商品管理（积分定价、封面、详情、排序、一键上下架、按在售/售罄/下架筛选与搜索）
 - 卡密库存页：可用/已售/停用统计、批量导入、导出全部卡密 CSV
 - 图片上传：后台发文/商品页可上传封面图、编辑器一键插入 Markdown 图片，文件存 Cloudflare R2，通过 `/img/...` 访问（长缓存）；也兼容直接填写外部图片 URL
+- 图片库（后台「图片」）：按月筛选、分页、缩略图网格、总张数与总占用、多选/拖拽批量上传（逐张进度）、复制链接、删除；删除后原图 URL 立即失效
 - 两种交付：`card` 卡密自动发货（批量导入、自动去重、库存自动计算）、`text` 固定内容
 - 原子扣积分 + 原子分配卡密，并发安全；积分不足 / 售罄自动回退不扣分
 - 卡密售出后不可删除；库存不足时退款（积分原路退回）
@@ -32,10 +36,11 @@
 **账户与后台**
 - 邮箱 + 密码注册登录（PBKDF2-SHA256 10 万次、会话 Cookie HttpOnly/SameSite=Lax、登录失败限流）
 - 首个注册用户自动成为管理员，或用 `SETUP_KEY` 在 `/setup` 初始化
-- 后台：概览统计、文章、分类、商品、卡密、兑换码、订单、用户（手动调积分）、站点设置、MCP 密钥
+- 后台：概览统计、文章、分类、商品、图片、卡密、兑换码、订单、用户（手动调积分）、站点设置、MCP 密钥
 - 站点设置（分组表单，保存即生效）：基础信息与 Logo 字标、首页/商城文案、顶部公告、页脚与 SEO
 - 主题外观：默认主题（浅色 / 深色 / 跟随系统）、5 套强调色、标准/宽屏布局；访客可在导航栏一键切换深浅色
-- SEO：canonical、Open Graph / Twitter Card、description/keywords 元信息
+- SEO：canonical、Open Graph / Twitter Card、description/keywords 元信息、RSS、sitemap
+- 视觉与可访问性：自托管字体（Bricolage Grotesque / JetBrains Mono，`public/fonts`，无外部字体请求）、暗色主题、响应式（手机导航横向滚动）、跳转到正文链接、`prefers-reduced-motion` 降级
 
 **MCP 服务端**
 - 端点：`POST /mcp`（Streamable HTTP / JSON-RPC 2.0），鉴权 `Authorization: Bearer <密钥>`
@@ -59,7 +64,7 @@ MCP 客户端配置示例（Cursor / Claude 等支持远程 HTTP MCP 的客户�
 {
   "mcpServers": {
     "nxz-blog-shop": {
-      "url": "https://shop.nxz.cc/mcp",
+      "url": "https://shop.piaoliu.ccwu.cc/mcp",
       "headers": { "Authorization": "Bearer nxz_xxxxxxxxxxxxxxxx" }
     }
   }
@@ -69,9 +74,9 @@ MCP 客户端配置示例（Cursor / Claude 等支持远程 HTTP MCP 的客户�
 ## 技术栈
 
 - [Hono](https://hono.dev) + TypeScript + Hono JSX（SSR）
-- Cloudflare Workers（静态资源 + API 同一个 Worker）+ D1（SQLite）
+- Cloudflare Workers（静态资源 + API 同一个 Worker）+ D1（SQLite）+ R2（图片）
 - `marked` 渲染 Markdown
-- 无前端构建步骤，CSS/JS 在 `public/` 下直接由 Workers Assets 托管
+- 无前端构建步骤，CSS/JS/字体在 `public/` 下直接由 Workers Assets 托管
 
 ## 目录结构
 
@@ -89,10 +94,10 @@ src/
     admin.tsx        管理后台
     mcp.ts           MCP JSON-RPC 端点与工具实现
 migrations/0001_init.sql   初始表结构（后续 0002 置顶/主题、0003 文章分类）
-public/                    样式、脚本、图标
+public/                    样式、脚本、图标、自托管字体（fonts/）
 scripts/
-  node-server.mjs    本地 Node 预览（绕开 workerd 的兼容方案）
-  test-flow.mjs      端到端流程测试（125 项断言）
+  node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets，绕开 workerd 的兼容方案）
+  test-flow.mjs      端到端流程测试（140 项断言）
 ```
 
 ## 本地运行

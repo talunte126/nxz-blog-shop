@@ -5,8 +5,8 @@
 //
 // Usage: node scripts/node-server.mjs [port] [sqlite-file]
 import { createServer } from 'node:http'
-import { readFileSync, readdirSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { readFileSync, readdirSync, mkdirSync, existsSync, statSync } from 'node:fs'
+import { join, dirname, extname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import esbuild from 'esbuild'
@@ -60,17 +60,27 @@ export class R2Shim {
   async put(key, value, options = {}) {
     const buf = value instanceof ArrayBuffer ? Buffer.from(value) : Buffer.from(value)
     const meta = options.httpMetadata || {}
-    this.store.set(key, { body: buf, contentType: meta.contentType || 'application/octet-stream', cacheControl: meta.cacheControl || '' })
+    this.store.set(key, {
+      body: buf,
+      contentType: meta.contentType || 'application/octet-stream',
+      cacheControl: meta.cacheControl || '',
+      customMetadata: options.customMetadata || {},
+      uploaded: options.uploaded || new Date(),
+    })
     return { key }
   }
   async get(key) {
     const item = this.store.get(key)
     if (!item) return null
+    const etag = '"' + Buffer.from(key).toString('base64').slice(0, 12) + '"'
     return {
       key,
       body: item.body,
-      etag: '"' + Buffer.from(key).toString('base64').slice(0, 12) + '"',
-      httpEtag: '"' + Buffer.from(key).toString('base64').slice(0, 12) + '"',
+      size: item.body.length,
+      uploaded: item.uploaded,
+      etag,
+      httpEtag: etag,
+      customMetadata: item.customMetadata,
       writeHttpMetadata(headers) {
         headers.set('content-type', item.contentType)
         if (item.cacheControl) headers.set('cache-control', item.cacheControl)
@@ -80,8 +90,31 @@ export class R2Shim {
   async delete(key) {
     this.store.delete(key)
   }
-  async list() {
-    return { objects: [...this.store.keys()].map((k) => ({ key: k })) }
+  // Mimics R2Bucket.list({ prefix, limit, cursor, delimiter }).
+  async list(options = {}) {
+    const prefix = options.prefix || ''
+    const limit = Math.min(Math.max(Number(options.limit) || 1000, 1), 1000)
+    const start = Number(options.cursor) || 0
+    const keys = [...this.store.keys()].filter((k) => k.startsWith(prefix)).sort()
+    const page = keys.slice(start, start + limit)
+    const objects = page.map((k) => {
+      const it = this.store.get(k)
+      return {
+        key: k,
+        size: it.body.length,
+        uploaded: it.uploaded,
+        etag: '"' + Buffer.from(k).toString('base64').slice(0, 12) + '"',
+        httpMetadata: { contentType: it.contentType },
+        customMetadata: it.customMetadata,
+      }
+    })
+    const truncated = start + limit < keys.length
+    return {
+      objects,
+      truncated,
+      cursor: truncated ? String(start + limit) : undefined,
+      delimitedPrefixes: options.delimiter ? [...new Set(keys.map((k) => k.split(options.delimiter)[0] + options.delimiter))] : [],
+    }
   }
 }
 
@@ -138,6 +171,35 @@ export async function bundleApp() {
   return mod.default
 }
 
+// Serves ./public the same way Workers Assets does, so local preview has CSS / fonts / app.js.
+const MIME_BY_EXT = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+}
+function publicAssets() {
+  const root = join(ROOT, 'public')
+  return {
+    async fetch(request) {
+      let pathname = ''
+      try { pathname = decodeURIComponent(new URL(request.url).pathname) } catch { return new Response('Not Found', { status: 404 }) }
+      if (pathname.endsWith('/')) pathname += 'index.html'
+      const file = join(root, pathname.replace(/^\/+/, ''))
+      if (!file.startsWith(root) || !existsSync(file) || !statSync(file).isFile()) return new Response('Not Found', { status: 404 })
+      return new Response(readFileSync(file), { headers: { 'content-type': MIME_BY_EXT[extname(file).toLowerCase()] || 'application/octet-stream' } })
+    },
+  }
+}
+
 export async function startServer({ port = 8787, dbFile = ':memory:', env = {} } = {}) {
   const app = await bundleApp()
   const d1 = new D1Shim(dbFile)
@@ -146,7 +208,7 @@ export async function startServer({ port = 8787, dbFile = ':memory:', env = {} }
   const workerEnv = {
     DB: d1,
     IMAGES: r2,
-    ASSETS: { fetch: async () => new Response('Not Found', { status: 404 }) },
+    ASSETS: publicAssets(),
     SETUP_KEY: 'test-setup-key-local',
     SITE_URL: `http://127.0.0.1:${port}`,
     ...env,
@@ -163,7 +225,13 @@ export async function startServer({ port = 8787, dbFile = ':memory:', env = {} }
       }
       const url = `http://${req.headers.host || `127.0.0.1:${port}`}${req.url}`
       const request = new Request(url, { method: req.method, headers, body: hasBody ? Buffer.concat(chunks) : undefined })
-      const response = await app.fetch(request, workerEnv, { waitUntil() {}, passThroughOnException() {} })
+      // Workers Assets serves matching static files before the Worker runs (same as production).
+      let response
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const assetRes = await workerEnv.ASSETS.fetch(request)
+        if (assetRes.status === 200) response = assetRes
+      }
+      if (!response) response = await app.fetch(request, workerEnv, { waitUntil() {}, passThroughOnException() {} })
       res.statusCode = response.status
       response.headers.forEach((value, key) => {
         if (key.toLowerCase() === 'set-cookie') return

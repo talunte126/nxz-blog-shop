@@ -57,10 +57,13 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
         {ogImage ? <meta property="og:image" content={ogImage} /> : null}
         <meta name="twitter:card" content={ogImage ? 'summary_large_image' : 'summary'} />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="alternate" type="application/rss+xml" title={`${siteName} · RSS`} href="/rss.xml" />
+        <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
         <link rel="stylesheet" href="/style.css" />
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT }} />
       </head>
       <body>
+        <a class="skip-link" href="#main">跳到正文</a>
         <header class="site-header">
           <div class="container header-inner">
             <a class="brand" href="/">
@@ -70,10 +73,11 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
                 <small>{subtitle}</small>
               </span>
             </a>
-            <nav class="site-nav">
+            <nav class="site-nav" aria-label="主导航">
               <a class={navClass(active, 'home')} href="/">首页</a>
               <a class={navClass(active, 'blog')} href="/blog">博客</a>
               <a class={navClass(active, 'shop')} href="/shop">积分商城</a>
+              <a class={navClass(active, 'search')} href="/search">搜索</a>
               {user ? (
                 <>
                   <a class={navClass(active, 'me')} href="/me">个人中心</a>
@@ -107,31 +111,37 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
 
         {ok ? (
           <div class="container">
-            <div class="flash ok">{ok}</div>
+            <div class="flash ok" role="status">{ok}</div>
           </div>
         ) : null}
         {err ? (
           <div class="container">
-            <div class="flash err">{err}</div>
+            <div class="flash err" role="alert">{err}</div>
           </div>
         ) : null}
 
-        <main class="container main">{children}</main>
+        <main id="main" class="container main">{children}</main>
 
         <footer class="site-footer">
           <div class="container footer-inner">
-            <div>
-              <strong>{settings.footer_text || siteName}</strong>
-              <p class="muted small">{settings.contact || ''}</p>
+            <div class="footer-brand">
+              <span class="brand-mark" aria-hidden="true">{logomark}</span>
+              <div>
+                <strong>{settings.footer_text || siteName}</strong>
+                <p class="muted small">{settings.contact || subtitle}</p>
+              </div>
             </div>
             <div class="footer-links">
               <a href="/blog">博客</a>
               <a href="/shop">积分商城</a>
               <a href="/me">个人中心</a>
+              <a href="/search">搜索</a>
+              <a href="/rss.xml">RSS</a>
               {settings.icp ? <span class="muted small">{settings.icp}</span> : null}
             </div>
           </div>
         </footer>
+        <button type="button" class="to-top" data-to-top aria-label="回到顶部" title="回到顶部">↑</button>
         <script src="/app.js"></script>
       </body>
     </html>
