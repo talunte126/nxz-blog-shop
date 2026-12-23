@@ -4,21 +4,23 @@
 
 ```
 Markdown + 封面 HTML
-  → 渲染 PNG（几何自检：溢出 / 裁切 / 出框 / 字体 / 图片）
-  → 上传 R2（/img/YYYY/MM/xxx.png）
+  → 渲染 PNG（几何自检：溢出 / 裁切 / 出框 / 字体 / 图片）并导出轻量 WebP
+  → 上传 R2（优先 WebP：/img/YYYY/MM/xxx.webp，PNG 仅留作本地母版）
   → 临时 MCP 密钥发布（create_post / update_post / create_product / update_product）
   → 吊销临时密钥并验证 401
   → 线上验收（200 / h1 / JSON-LD / 封面 / 列表收录）
 ```
 
 纯本地工具，不参与站点构建与部署。仅依赖 Python 标准库 + Node（渲染用 Playwright 驱动本机 Chrome）。
+WebP 压缩依赖 `sharp`（可选）：装了就自动把封面/正文图转成缩宽 WebP（默认封面最宽 1600、正文图 1400，质量 82），没装则回退上传原 PNG，流水线不会失败。
 
 ## 文件
 
 | 文件 | 作用 |
 | --- | --- |
 | `publish.py` | CLI 主程序：`init / cover / upload / run / verify / call / revoke` |
-| `render.mjs` | 通用 HTML→PNG 渲染 + 几何自检（Playwright + 本机 Chrome，自动探测路径） |
+| `render.mjs` | 通用 HTML→PNG 渲染 + 几何自检（Playwright + 本机 Chrome，自动探测路径）；默认顺带导出 `.webp`（`--no-webp` 关闭） |
+| `to-webp.mjs` | 任意位图转 WebP（缩宽 + 去元数据 + 质量 82），供 `publish.py` 与批量迁移复用 |
 | `templates/cover_base.html` | 封面骨架（站点同款「纸上终端 · 凭证美学」，`init` 时自动填文案并修正字体相对路径） |
 
 ## 快速开始
@@ -63,7 +65,7 @@ python scripts/publish/publish.py revoke <key_id>
 | `excerpt` / `tags` / `category` / `status` | 摘要、标签数组、分类名（不存在会自动创建）、`published`/`draft`/`scheduled` |
 | `publish_at` | `status=scheduled` 时必填（ISO 8601 或 `YYYY-MM-DD HH:mm`，北京时间） |
 | `content_file` 或 `content` | Markdown 正文文件 / 直接内联 |
-| `cover_html` + `cover_png` | 给 HTML 就渲染后上传；只给 `cover_png` 就直接上传；都不给则无封面 |
+| `cover_html` + `cover_png` | 给 HTML 就渲染后上传；只给 `cover_png` 就直接上传（有 `sharp` 时自动转 WebP 再上传）；都不给则无封面 |
 | `cover_size` / `cover_scale` | 设计稿尺寸（默认 `[1200, 675]`）/ 输出倍率（默认 2 → 2400×1350） |
 | `cover` | 直接用现成 URL，跳过上传 |
 | `require_fonts` | 必须加载成功的字体族，如 `["Bricolage", "JBMono"]` |

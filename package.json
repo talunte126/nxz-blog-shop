@@ -6,7 +6,8 @@
   "description": "逆行者AI 博客 + 积分商城（Cloudflare Workers + D1，兑换码积分制，支持 MCP）",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "stamp": "node scripts/stamp-assets.mjs",
+    "deploy": "node scripts/stamp-assets.mjs && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "db:migrate:local": "wrangler d1 migrations apply nxz-blog-shop --local",
     "db:migrate:remote": "wrangler d1 migrations apply nxz-blog-shop --remote",

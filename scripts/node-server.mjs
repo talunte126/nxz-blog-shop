@@ -9,6 +9,7 @@ import { readFileSync, readdirSync, mkdirSync, existsSync, statSync } from 'node
 import { join, dirname, extname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib'
 import esbuild from 'esbuild'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -186,16 +187,62 @@ const MIME_BY_EXT = {
   '.txt': 'text/plain; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
 }
+// Mirrors public/_headers so local preview behaves like Workers Static Assets (cache headers).
+function loadHeaderRules(root) {
+  const file = join(root, '_headers')
+  if (!existsSync(file)) return []
+  const rules = []
+  let cur = null
+  for (const raw of readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (!raw.trim() || raw.trim().startsWith('#')) continue
+    if (!/^\s/.test(raw)) {
+      cur = { pattern: raw.trim(), headers: {} }
+      rules.push(cur)
+      continue
+    }
+    const i = raw.indexOf(':')
+    if (cur && i > 0) cur.headers[raw.slice(0, i).trim().toLowerCase()] = raw.slice(i + 1).trim()
+  }
+  return rules
+}
+function matchHeaderPattern(pattern, pathname) {
+  if (pattern === '/*') return true
+  if (!pattern.includes('*')) return pattern === pathname
+  const re = new RegExp('^' + pattern.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$')
+  return re.test(pathname)
+}
+function headersFor(rules, pathname) {
+  const out = {}
+  for (const r of rules) if (matchHeaderPattern(r.pattern, pathname)) Object.assign(out, r.headers)
+  return out
+}
+const COMPRESSIBLE = /^(text\/|application\/(javascript|json|xml)|image\/svg)/
 function publicAssets() {
   const root = join(ROOT, 'public')
+  const rules = loadHeaderRules(root)
   return {
     async fetch(request) {
       let pathname = ''
       try { pathname = decodeURIComponent(new URL(request.url).pathname) } catch { return new Response('Not Found', { status: 404 }) }
-      if (pathname.endsWith('/')) pathname += 'index.html'
-      const file = join(root, pathname.replace(/^\/+/, ''))
+      const lookup = pathname.endsWith('/') ? pathname + 'index.html' : pathname
+      const file = join(root, lookup.replace(/^\/+/, ''))
       if (!file.startsWith(root) || !existsSync(file) || !statSync(file).isFile()) return new Response('Not Found', { status: 404 })
-      return new Response(readFileSync(file), { headers: { 'content-type': MIME_BY_EXT[extname(file).toLowerCase()] || 'application/octet-stream' } })
+      const type = MIME_BY_EXT[extname(file).toLowerCase()] || 'application/octet-stream'
+      const headers = { 'content-type': type, 'x-content-type-options': 'nosniff', ...headersFor(rules, pathname) }
+      let body = readFileSync(file)
+      if (COMPRESSIBLE.test(type) && body.length > 512) {
+        const ae = request.headers.get('accept-encoding') || ''
+        if (/\bbr\b/.test(ae)) {
+          body = brotliCompressSync(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } })
+          headers['content-encoding'] = 'br'
+          headers.vary = 'Accept-Encoding'
+        } else if (/\bgzip\b/.test(ae)) {
+          body = gzipSync(body, { level: 6 })
+          headers['content-encoding'] = 'gzip'
+          headers.vary = 'Accept-Encoding'
+        }
+      }
+      return new Response(body, { status: 200, headers })
     },
   }
 }

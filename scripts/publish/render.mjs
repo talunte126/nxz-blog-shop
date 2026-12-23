@@ -219,9 +219,29 @@ try {
 
   await page.screenshot({ path: pngPath, clip: { x: 0, y: 0, width, height } });
 
+  // 额外导出一份轻量 WebP（封面线上实际引用它；PNG 保留作为本地母版）
+  let webpPath = null;
+  if (!args['no-webp']) {
+    try {
+      const sharp = require('sharp');
+      const maxW = parseInt(args['webp-width'] || '1600', 10) || 1600;
+      const q = parseInt(args['webp-quality'] || '82', 10) || 82;
+      webpPath = pngPath.replace(/\.png$/i, '') + '.webp';
+      await sharp(pngPath)
+        .resize({ width: Math.min(maxW, Math.round(width * scale)), withoutEnlargement: true })
+        .webp({ quality: q, effort: 5 })
+        .toFile(webpPath);
+      console.error(`[render] webp ${path.basename(webpPath)} ${fs.statSync(webpPath).size}B (原 PNG ${fs.statSync(pngPath).size}B)`);
+    } catch (e) {
+      webpPath = null;
+      console.error('[render] 跳过 WebP（未安装 sharp 或转换失败）: ' + (e && e.message ? e.message : e));
+    }
+  }
+
   const out = {
     ok: info.issues.length === 0 && info.overflow[0] <= 0 && info.overflow[1] <= 0,
     png: pngPath,
+    webp: webpPath,
     width: width * scale,
     height: height * scale,
     scale,

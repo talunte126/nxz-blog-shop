@@ -374,6 +374,51 @@ async function compressImage(file) {
   });
 }());
 
+// Shop: live coupon validation + payable price preview (server-rendered truth, DOM swapped).
+(function () {
+  var form = document.querySelector('form[data-buy-form]');
+  if (!form) return;
+  var input = form.querySelector('[data-coupon-input]');
+  var preview = document.getElementById('coupon-preview');
+  var btn = form.querySelector('[data-buy-btn]');
+  var hint = document.getElementById('buy-hint');
+  if (!input || !preview || !btn) return;
+  var slug = form.getAttribute('data-slug') || '';
+  var timer = null;
+  var seq = 0;
+  var last = input.value.trim();
+  function apply(doc) {
+    var p = doc.getElementById('coupon-preview');
+    if (p) preview.innerHTML = p.innerHTML;
+    var b = doc.querySelector('[data-buy-btn]');
+    if (b) {
+      btn.textContent = b.textContent;
+      btn.disabled = b.disabled;
+    }
+    var h = doc.getElementById('buy-hint');
+    if (h && hint) hint.innerHTML = h.innerHTML;
+  }
+  function check() {
+    var val = input.value.trim();
+    if (val === last) return;
+    last = val;
+    var my = ++seq;
+    var url = '/shop/' + encodeURIComponent(slug) + (val ? '?coupon=' + encodeURIComponent(val) : '');
+    fetch(url, { headers: { Accept: 'text/html' }, credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (html) {
+        if (!html || my !== seq) return;
+        apply(new DOMParser().parseFromString(html, 'text/html'));
+      })
+      .catch(function () {});
+  }
+  input.addEventListener('input', function () {
+    clearTimeout(timer);
+    timer = setTimeout(check, 350);
+  });
+  input.addEventListener('blur', check);
+}());
+
 function fallbackCopy(text, cb) {
   var ta = document.createElement('textarea');
   ta.value = text;

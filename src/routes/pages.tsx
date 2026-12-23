@@ -851,6 +851,7 @@ ${items}
           ],
         })
 
+    const notice = noticeFrom((k) => c.req.query(k))
     return c.html(
       <Layout
         nonce={c.get('nonce')}
@@ -858,6 +859,8 @@ ${items}
         settings={settings}
         user={c.get('user')}
         active="blog"
+        ok={notice.ok}
+        err={notice.err}
         seo={{
           path: `/blog/${encodeURIComponent(post.slug)}`,
           description: post.excerpt || truncate(plainText(post.content || ''), 120),
@@ -1111,7 +1114,6 @@ ${items}
       .first<Product>()
     if (!product) return c.notFound()
     const soldOut = product.delivery_type === 'card' ? product.stock <= 0 : product.stock !== -1 && product.stock <= 0
-    const affordable = user ? user.points >= product.price_points : false
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const descHtml = renderMarkdown(product.description || '')
     const couponPrefill = str(c.req.query('coupon')).trim().slice(0, 40)
@@ -1126,6 +1128,13 @@ ${items}
     }
     const limitReached = limit > 0 && bought >= limit
     const couponCheck = user && couponPrefill && !soldOut && !limitReached ? await checkCoupon(db, user.id, product, couponPrefill) : null
+    const couponDiscount = couponCheck?.ok ? Math.max(0, Number(couponCheck.discount) || 0) : 0
+    const payable = Math.max(0, product.price_points - couponDiscount)
+    const affordable = user ? user.points >= payable : false
+    // 一次性请求令牌：防止双击 / 双标签页重复提交造成重复扣分
+    const buyToken = user && !soldOut && !limitReached ? await createAuthToken(db, user.id, 'buy', 30 * 60 * 1000) : ''
+    const canBuy = !!user && !soldOut && !limitReached
+    const btnText = soldOut ? '暂时售罄' : limitReached ? '已达限购上限' : `用 ${payable} 积分兑换`
     return c.html(
       <Layout nonce={c.get('nonce')} title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined }}>
         <a class="back" href="/shop">← 返回商城</a>
@@ -1146,33 +1155,36 @@ ${items}
               <span class={`badge ${soldOut ? 'bad' : 'ok'}`}>{soldOut ? '已售罄' : `库存 ${product.stock === -1 ? '充足' : product.stock}`}</span>
             </div>
             {product.category ? <p class="muted small">分类：<a href={`/shop?cat=${encodeURIComponent(product.category)}`}>{product.category}</a></p> : null}
-            {couponCheck ? (
-              couponCheck.ok ? (
-                <p class="notice ok small">优惠券可用：立减 {couponCheck.discount} 积分，实付 {Math.max(0, product.price_points - couponCheck.discount)} 积分</p>
-              ) : (
-                <p class="notice err small">优惠券不可用：{couponCheck.error}</p>
-              )
-            ) : null}
+            <div id="coupon-preview" aria-live="polite">
+              {couponCheck ? (
+                couponCheck.ok ? (
+                  <p class="notice ok small">优惠券可用：立减 {couponCheck.discount} 积分，实付 {payable} 积分</p>
+                ) : (
+                  <p class="notice err small">优惠券不可用：{couponCheck.error}</p>
+                )
+              ) : null}
+            </div>
             {user ? (
-              <form method="post" action={`/shop/${encodeURIComponent(product.slug)}/buy`} class="buy-form">
+              <form method="post" action={`/shop/${encodeURIComponent(product.slug)}/buy`} class="buy-form" data-buy-form data-slug={product.slug}>
                 {limitReached ? <p class="notice err small">该商品每人限兑 {limit} 件，你已兑换 {bought} 件，无法再次兑换。</p> : null}
-                {!soldOut && !limitReached ? (
+                {canBuy ? (
                   <>
                     <label class="coupon-field">
                       优惠券码（可选）
-                      <input type="text" name="coupon" value={couponPrefill} maxlength={40} placeholder="没有就留空" autocomplete="off" autocapitalize="characters" spellcheck={false} />
+                      <input type="text" name="coupon" value={couponPrefill} maxlength={40} placeholder="没有就留空" autocomplete="off" autocapitalize="characters" spellcheck={false} data-coupon-input />
                     </label>
                     <TurnstileBox env={c.env} />
+                    <input type="hidden" name="req_token" value={buyToken} />
                   </>
                 ) : null}
-                <button class="btn btn-lg" type="submit" disabled={soldOut || limitReached}>
-                  {soldOut ? '暂时售罄' : limitReached ? '已达限购上限' : `用 ${product.price_points} 积分兑换`}
+                <button class="btn btn-lg" type="submit" data-buy-btn disabled={!canBuy || (!!user && !affordable)}>
+                  {btnText}
                 </button>
-                <p class="muted small">
+                <p class="muted small" id="buy-hint">
                   当前积分：<strong>{user.points}</strong>
-                  {!soldOut && !limitReached && !affordable ? (
+                  {canBuy && !affordable ? (
                     <>
-                      （还差 {product.price_points - user.points} 积分，<a href="/me">去兑换积分</a>）
+                      （还差 {payable - user.points} 积分，<a href="/me">去兑换积分</a>）
                     </>
                   ) : null}
                 </p>
@@ -1244,6 +1256,14 @@ ${items}
     const coupon = str(form.coupon).trim().slice(0, 40)
     const redirectBack = (key: 'ok' | 'err', msg: string) =>
       c.redirect(withMsg(coupon ? `${back}?coupon=${encodeURIComponent(coupon)}` : back, key, msg))
+    // 幂等：同一份表单令牌只能提交一次，拦截双击 / 多标签页重复扣分
+    const rawBuyToken = str(form.req_token).trim()
+    if (rawBuyToken) {
+      const tk = await peekAuthToken(db, 'buy', rawBuyToken)
+      if (!tk || tk.user_id !== user.id || !(await markTokenUsed(db, tk.id))) {
+        return redirectBack('err', '这次兑换请求已处理或已失效，请勿重复提交；如未成功请刷新页面重试。')
+      }
+    }
     const product = await db.prepare("SELECT * FROM products WHERE slug = ? AND status = 'active'").bind(slug).first<Product>()
     if (!product) return c.redirect(withMsg('/shop', 'err', '商品不存在或已下架'))
     const ip = clientIp(c)
@@ -1377,7 +1397,8 @@ ${items}
     await audit(db, { id: created.id, email }, 'register', `user:${created.id}`, inviter ? `invited_by=${inviter.id}` : '', ip)
     const session = await createSession(db, created.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
-    return c.redirect(next === '/' ? (role === 'admin' ? '/admin' : '/me') : next)
+    const dest = next === '/' ? (role === 'admin' ? '/admin' : '/me') : next
+    return c.redirect(withMsg(dest, 'ok', inviter && inviteeReward > 0 ? `注册成功，欢迎加入！受邀奖励 ${inviteeReward} 积分已到账。` : '注册成功，欢迎加入！'))
   })
 
   app.get('/login', async (c) => {
@@ -1437,7 +1458,7 @@ ${items}
     await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso(), user.id).run()
     const session = await createSession(db, user.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
-    return c.redirect(next)
+    return c.redirect(next === '/' ? (user.role === 'admin' ? '/admin' : '/me') : next)
   })
 
   app.get('/login/2fa', async (c) => {
@@ -1514,7 +1535,7 @@ ${items}
     await audit(db, user, 'login_2fa', `user:${user.id}`, '', clientIp(c))
     const session = await createSession(db, user.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
-    return c.redirect(next)
+    return c.redirect(next === '/' ? (user.role === 'admin' ? '/admin' : '/me') : next)
   })
 
   app.post('/logout', async (c) => {

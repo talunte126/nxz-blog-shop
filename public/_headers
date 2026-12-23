@@ -1,6 +1,10 @@
 # Cloudflare Workers Static Assets headers (public/)
 # 只作用于静态资源直出；页面与接口的响应头由 src/index.tsx 的 secureHeaders 负责。
 
+# 带哈希的指纹静态资源（scripts/stamp-assets.mjs 产出）：永久长缓存
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
 # 带内容的字体文件名含哈希/版本，可长缓存
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
@@ -8,7 +12,7 @@
 /favicon.svg
   Cache-Control: public, max-age=86400
 
-# 非哈希文件名：短缓存，避免发布后长期拿到旧 CSS / JS
+# 非哈希文件名（兼容旧链接）：短缓存，页面已改用 /assets/ 指纹文件
 /style.css
   Cache-Control: public, max-age=3600
 

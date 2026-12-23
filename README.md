@@ -112,11 +112,12 @@ src/
     mcp.ts           MCP JSON-RPC 端点与工具实现
 migrations/0001~0004      初始表结构、置顶/主题、文章分类、优化扩展（评论/优惠券/签到/版本/令牌/审计等）
 .github/workflows/ci.yml   CI：类型检查 + 端到端测试，main 分支自动部署（需配置 CF Secrets）
-public/                    样式、脚本、图标、自托管字体（fonts/）
+public/                    样式、脚本、图标、自托管字体（fonts/）、指纹资源（assets/）
 scripts/
-  node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets，绕开 workerd 的兼容方案）
-  test-flow.mjs      端到端流程测试（287 项断言）
-  publish/           本地发布工具：封面渲染自检 + 上传 R2 + MCP 发布 + 吊销密钥 + 线上验收（见 scripts/publish/README.md）
+  node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets：_headers 缓存头 + br/gzip 压缩）
+  stamp-assets.mjs   给 style.css / app.js 生成带内容哈希的副本到 public/assets/ 并写入 src/lib/asset-version.ts
+  test-flow.mjs      端到端流程测试（297 项断言）
+  publish/           本地发布工具：封面渲染自检 + WebP 压缩 + 上传 R2 + MCP 发布 + 吊销密钥 + 线上验收（见 scripts/publish/README.md）
 ```
 
 ## 本地运行
@@ -127,6 +128,12 @@ cp .dev.vars.example .dev.vars
 npm run db:migrate:local    # 本地 D1 建表
 npm run dev                 # http://127.0.0.1:8787
 ```
+
+## 静态资源与缓存
+
+- `public/style.css` / `public/app.js` 是源文件；`npm run stamp` 会把它们复制成 `public/assets/style.<hash>.css`、`app.<hash>.js` 并生成 `src/lib/asset-version.ts`，页面只引用带指纹的地址（`/assets/*` 为 `immutable` 一年强缓存）。
+- **改了样式或脚本后、部署前请运行 `npm run stamp`**（`npm run deploy` 与 CI 已自动执行）。
+- 样式/脚本在本地 Node 预览与线上都会按 `Accept-Encoding` 返回 br/gzip；等宽字体 JetBrains Mono 只用于 `code / pre / 代码块` 等元素，正文页面不会额外下载。
 
 如果本机 `workerd` 无法启动（部分 Windows 环境会栈溢出崩溃），可以用 Node 预览：
 

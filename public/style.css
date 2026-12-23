@@ -73,7 +73,9 @@
   --radius: 12px;
   --shadow: 0 1px 0 rgba(25, 21, 16, 0.04), 0 10px 26px -18px rgba(25, 21, 16, 0.28);
   --font-sans: "Bricolage Grotesque", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", monospace;
+  --font-mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", Menlo, monospace;
+  /* 代码类元素才加载 JetBrains Mono（按需下载，不阻塞首屏） */
+  --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", monospace;
   --mono: var(--font-mono);
 }
 
@@ -157,8 +159,11 @@ html[data-theme="dark"] body { background-image: radial-gradient(rgba(255, 255, 
 a { color: var(--accent-dark); text-decoration: none; }
 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 img { max-width: 100%; height: auto; display: block; }
-code { font-family: var(--font-mono); font-size: max(0.86em, 12px); background: var(--code-bg); padding: 0.1em 0.38em; border-radius: 5px; word-break: break-all; }
-pre { margin: 0; }
+code { font-family: var(--font-code); font-size: max(0.86em, 12px); background: var(--code-bg); padding: 0.1em 0.38em; border-radius: 5px; word-break: break-all; }
+pre { margin: 0; font-family: var(--font-code); }
+.code-box, .order-delivery pre { font-family: var(--font-code); }
+/* 非代码内容（如微信号展示）不触发代码字体下载 */
+code.rail-contact-code { font-family: var(--font-mono); }
 h1, h2, h3 { font-family: var(--font-sans); line-height: 1.25; color: var(--ink); letter-spacing: -0.015em; }
 h1 { font-size: 1.9rem; margin: 0.2rem 0 0.6rem; font-weight: 800; }
 h2 { font-size: 1.32rem; margin: 0 0 0.8rem; font-weight: 700; }
@@ -949,6 +954,8 @@ img[hidden] { display: none !important; }
 @media (max-width: 720px) {
   .header-inner { flex-wrap: nowrap; gap: 0.5rem; padding: 0.45rem 0; }
   .brand-text small { display: none; }
+  /* 窄屏统一 16px，避免 iOS 聚焦缩放 */
+  input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="date"], input[type="datetime-local"], input[type="time"], select, textarea, .adm-search input { font-size: 16px; }
   .site-nav { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
   .site-nav::-webkit-scrollbar { display: none; }
   .site-nav > a, .site-nav .link-btn { padding: 0.35rem 0.5rem; font-size: 0.9rem; }
@@ -1012,7 +1019,9 @@ img[hidden] { display: none !important; }
     min-height: 44px;
   }
   .btn-sm { padding-top: 0.5rem; padding-bottom: 0.5rem; }
-  .theme-toggle, .adm-icon-btn { width: 44px; height: 44px; min-width: 44px; }
+  .theme-toggle, .adm-icon-btn, .theme-toggle.mast-theme { width: 44px; height: 44px; min-width: 44px; }
+  /* iOS 聚焦输入框时字号小于 16px 会触发页面缩放 */
+  input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="date"], input[type="datetime-local"], input[type="time"], select, textarea, .adm-search input { font-size: 16px; }
   .to-top { width: 44px; height: 44px; }
   .site-nav > a, .site-nav .link-btn { padding-top: 0.5rem; padding-bottom: 0.5rem; }
   .cats a, .rail-tags a { padding-top: 0.5rem; padding-bottom: 0.5rem; }

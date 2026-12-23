@@ -41,6 +41,7 @@ for _s in (sys.stdout, sys.stderr):
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 RENDER = os.path.join(HERE, 'render.mjs')
+TO_WEBP = os.path.join(HERE, 'to-webp.mjs')
 TEMPLATE = os.path.join(HERE, 'templates', 'cover_base.html')
 SITE = os.environ.get('NXZ_SITE', 'https://shop.piaoliu.ccwu.cc').rstrip('/')
 HOST = urllib.parse.urlparse(SITE).hostname
@@ -282,6 +283,28 @@ def upload(path, cookie=None):
         raise PublishError('上传失败 %s: %s' % (name, up))
     print('[upload] %s -> %s (%sx%s, %sB)' % (name, up['url'], up.get('width'), up.get('height'), up.get('size')))
     return up
+
+
+# ---------------------------------------------------------------- 图片压缩（WebP）
+
+def to_webp(path, max_width=1600, quality=82):
+    """把位图转成 WebP；未安装 sharp 等失败情况返回 None（调用方回退原图）。"""
+    if not path or not os.path.isfile(path):
+        return None
+    cmd = ['node', TO_WEBP, path, '--max-width', str(max_width), '--quality', str(quality)]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
+    info = None
+    if lines:
+        try:
+            info = json.loads(lines[-1])
+        except ValueError:
+            info = None
+    if p.returncode == 0 and info and info.get('ok'):
+        print('[webp] %s -> %s (%sx%s, %sB)' % (os.path.basename(path), os.path.basename(info['webp']), info.get('width'), info.get('height'), info.get('bytes')))
+        return info
+    print('[webp] 跳过 %s（%s）' % (os.path.basename(path), ((p.stderr or '').strip().splitlines() or ['转换失败'])[-1][:200]))
+    return None
 
 
 # ---------------------------------------------------------------- 封面渲染
@@ -627,21 +650,30 @@ def cmd_run(args):
     cover_url = m.get('cover') or ''
     cover_html = mf.resolve(m.get('cover_html'))
     cover_png = mf.resolve(m.get('cover_png')) or (os.path.join(mf.dir, 'cover.png') if cover_html else None)
+    cover_webp = None
     if cover_html and not args.no_render:
         w, h = (list(m.get('cover_size') or ([1200, 675] if kind == 'post' else [1200, 900])) + [None, None])[:2]
         info = render_cover(cover_html, cover_png, int(w), int(h), scale=float(m.get('cover_scale', 2)),
                             require_fonts=m.get('require_fonts'), bleed=m.get('bleed_selector'))
         print('[cover] %s %sx%s 自检通过' % (cover_png, info['width'], info['height']))
+        cover_webp = info.get('webp') if isinstance(info, dict) else None
     elif cover_png and not os.path.isfile(cover_png) and not cover_url:
         raise PublishError('封面 PNG 不存在: %s' % cover_png)
 
-    # 2) 上传图片（复用同一个登录 cookie）
+    # 2) 上传图片（复用同一个登录 cookie）；优先上传轻量 WebP，PNG 仅留本地
     cookie = None
     if cover_png and not cover_url:
         if not os.path.isfile(cover_png):
             raise PublishError('封面 PNG 不存在: %s' % cover_png)
+        upload_file = cover_png
+        if cover_webp and os.path.isfile(cover_webp):
+            upload_file = cover_webp
+        elif cover_png.lower().endswith(('.png', '.jpg', '.jpeg')):
+            conv = to_webp(cover_png)
+            if conv:
+                upload_file = conv['webp']
         cookie = login()
-        cover_url = upload(cover_png, cookie)['url']
+        cover_url = upload(upload_file, cookie)['url']
 
     extra_images = m.get('images') or []
     uploaded_images = {}
@@ -654,6 +686,10 @@ def cmd_run(args):
             if isinstance(item, str):
                 item = {'file': item}
             p = mf.resolve(item.get('file'))
+            if item.get('webp', True) and p.lower().endswith(('.png', '.jpg', '.jpeg')) and not item.get('no_webp'):
+                conv = to_webp(p, max_width=1400)
+                if conv:
+                    p = conv['webp']
             up = upload(p, cookie)
             bn = up['url'].rsplit('/', 1)[-1]
             uploaded_images[item.get('file')] = up['url']

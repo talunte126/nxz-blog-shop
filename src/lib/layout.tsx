@@ -1,6 +1,7 @@
 import type { FC, PropsWithChildren } from 'hono/jsx'
 import { raw } from 'hono/html'
 import type { NavCounts, User } from './core'
+import { APP_ASSET, STYLE_ASSET } from './asset-version'
 
 export interface SeoProps {
   path?: string
@@ -112,7 +113,9 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
   const base = (settings.site_url || '').replace(/\/+$/, '')
   const canonical = base && seo?.path ? `${base}${seo.path}` : ''
   const desc = seo?.description || settings.seo_keywords || subtitle
-  const ogImage = seo?.image || ''
+  // og:image 必须是绝对地址，爬虫/社交卡片不会解析相对路径
+  const rawImage = seo?.image || ''
+  const ogImage = rawImage && !/^https?:\/\//i.test(rawImage) ? `${base}${rawImage.startsWith('/') ? '' : '/'}${rawImage}` : rawImage
   return (
     <html lang="zh-CN" data-theme={mode} data-theme-mode={mode} data-accent={accent} data-width={width}>
       <head>
@@ -134,13 +137,13 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
         <link rel="alternate" type="application/rss+xml" title={`${siteName} · RSS`} href="/rss.xml" />
         <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
-        <link rel="stylesheet" href="/style.css" />
+        <link rel="stylesheet" href={STYLE_ASSET} />
         <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_BOOT }} />
         {seo?.jsonLd ? <script type="application/ld+json" nonce={nonce} dangerouslySetInnerHTML={{ __html: seo.jsonLd }} /> : null}
       </head>
       <body class={bodyClass}>
         {children}
-        <script src="/app.js"></script>
+        <script src={APP_ASSET} defer></script>
       </body>
     </html>
   )

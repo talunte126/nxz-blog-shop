@@ -628,7 +628,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         .run()
       await bumpCacheVersion(db)
       await audit(db, user, 'post_save', `post:${id}`, `${title}（${status}）`, ipOf(c))
-      const okMsg = status === 'scheduled' ? `文章已保存并定时发布：${fmtDateTime(publishAt)}` : '文章已更新'
+      const okMsg =
+        status === 'scheduled' ? `文章已保存并定时发布：${fmtDateTime(publishAt)}` : status === 'published' ? '文章已更新，前台已生效' : '草稿已保存'
       return c.redirect(withMsg(`/admin/posts/${id}/edit`, 'ok', okMsg))
     }
     const slug = await uniqueSlug(db, 'posts', slugInput || genSlug('post'))
@@ -641,7 +642,12 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .first<{ id: number }>()
     await bumpCacheVersion(db)
     await audit(db, user, 'post_create', `post:${created?.id ?? 0}`, `${title}（${status}）`, ipOf(c))
-    const okMsg = status === 'scheduled' ? `文章已保存，将在 ${fmtDateTime(publishAt)} 自动发布` : '文章已创建，可在下方复制预览链接分享草稿'
+    const okMsg =
+      status === 'scheduled'
+        ? `文章已保存，将在 ${fmtDateTime(publishAt)} 自动发布`
+        : status === 'published'
+          ? '文章已发布，前台现在可以访问'
+          : '草稿已保存，可在下方复制预览链接分享'
     return c.redirect(withMsg(`/admin/posts/${created?.id ?? 0}/edit`, 'ok', okMsg))
   })
 
