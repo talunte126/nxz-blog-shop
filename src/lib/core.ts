@@ -8,6 +8,13 @@ export interface Env {
   SETUP_KEY?: string
   MCP_API_KEY?: string
   SITE_URL?: string
+  /** Optional integrations (all degrade gracefully when unset). */
+  RESEND_API_KEY?: string
+  NOTIFY_EMAIL?: string
+  MAIL_FROM?: string
+  NOTIFY_WEBHOOK?: string
+  TURNSTILE_SECRET?: string
+  TURNSTILE_SITE_KEY?: string
 }
 
 export interface NavCounts {
@@ -15,6 +22,7 @@ export interface NavCounts {
   products: number
   codes: number
   orders: number
+  comments?: number
 }
 
 export interface AppEnv {
@@ -22,6 +30,8 @@ export interface AppEnv {
   Variables: {
     user: User | null
     nav?: NavCounts
+    /** Per-request CSP nonce for inline <script> (JSON-LD, theme boot). */
+    nonce: string
   }
 }
 
@@ -34,6 +44,11 @@ export interface User {
   points: number
   created_at: string
   last_login_at: string | null
+  invite_code?: string | null
+  invited_by?: number | null
+  totp_enabled?: number
+  totp_secret?: string | null
+  totp_recovery?: string | null
 }
 
 export interface Category {
@@ -63,6 +78,8 @@ export interface Post {
   views: number
   created_at: string
   updated_at: string
+  publish_at?: string | null
+  preview_token?: string | null
 }
 
 export interface Product {
@@ -80,6 +97,8 @@ export interface Product {
   sort: number
   created_at: string
   updated_at: string
+  category?: string
+  limit_per_user?: number
 }
 
 export interface Order {
@@ -93,6 +112,11 @@ export interface Order {
   delivery_content: string
   status: string
   created_at: string
+  coupon_code?: string
+  discount_points?: number
+  refunded_at?: string | null
+  refund_note?: string
+  updated_at?: string | null
 }
 
 export interface RedeemCode {
@@ -137,6 +161,7 @@ export interface ApiKey {
   created_at: string
   last_used_at: string | null
   revoked_at: string | null
+  scope?: 'read' | 'write' | string
 }
 
 export const DEFAULT_SETTINGS: Record<string, string> = {
@@ -156,6 +181,21 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   theme_mode: 'light',      // light | dark | auto（auto = 跟随系统）
   accent_preset: 'orange',  // orange | blue | emerald | violet | rose
   layout_width: 'standard', // standard | wide
+  comments_enabled: '1',
+  comments_auto_approve: '0',
+  checkin_points: '5',
+  invite_reward: '20',
+  invitee_reward: '10',
+  low_stock_threshold: '3',
+  backup_keep_days: '7',
+  about_text:
+    '逆行者AI 是一个个人技术博客与积分商城：记录 AI 应用、独立开发与 Cloudflare 全家桶的实战经验，同时用积分兑换精选数字好物。\n\n积分通过兑换码获得，不接入在线支付；兑换码可在个人中心兑换为积分，再用于兑换商品。',
+  shipping_text:
+    '本站商品均为数字内容，不涉及实物物流。\n\n- 卡密类商品：兑换成功后立即自动发货，卡密展示在「个人中心 → 我的订单」。\n- 固定内容类商品：兑换成功后直接在订单中展示交付内容。\n- 兑换码：联系站长购买后，在「个人中心」输入兑换码充值积分，积分即时到账。\n- 如遇卡密无法使用，请保留订单号联系站长核实补发。',
+  privacy_text:
+    '我们只收集提供服务所必需的信息：\n\n- 账号信息：邮箱、昵称、加密后的密码（PBKDF2 加盐哈希，不保存明文）。\n- 交易信息：订单记录、积分流水、兑换码使用记录。\n- 技术信息：登录会话、必要的访问日志，用于安全防护与故障排查。\n\n我们不会出售或向无关第三方共享你的个人信息。你可以联系站长申请更正或删除账号数据。',
+  terms_text:
+    '使用本站即表示你同意以下约定：\n\n- 积分与兑换码仅用于本站商城兑换，不可提现、不可反向兑换现金。\n- 兑换码一经使用即失效；因用户自身原因泄露兑换码造成的损失由用户自行承担。\n- 禁止通过脚本、漏洞或其他不正当方式获取积分或商品，违者本站有权冻结账号并清零积分。\n- 数字商品一经交付不支持无理由退换；如遇交付内容无法使用，可联系站长核实处理。',
 }
 
 export const THEME_MODES = ['light', 'dark', 'auto'] as const
@@ -178,6 +218,12 @@ export async function saveSettings(db: D1Database, values: Record<string, string
 
 export function nowIso(): string {
   return new Date().toISOString()
+}
+
+/** 北京时间（UTC+8）的日期键 YYYY-MM-DD，用于签到与按天去重。 */
+export function bjDay(now = Date.now()): string {
+  const bj = new Date(now + 8 * 3600 * 1000)
+  return `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, '0')}-${String(bj.getUTCDate()).padStart(2, '0')}`
 }
 
 export function fmtDate(iso: string | null | undefined): string {

@@ -1,8 +1,9 @@
 import { Hono } from 'hono'
 import type { D1Database } from '@cloudflare/workers-types'
-import type { AppEnv, ApiKey, Category, CodeBatch, NavCounts, Post, Product, RedeemCode, User } from '../lib/core'
+import type { AppEnv, ApiKey, Category, CodeBatch, NavCounts, Order, Post, Product, RedeemCode, User } from '../lib/core'
 import {
   DEFAULT_SETTINGS,
+  bjDay,
   fmtDate,
   fmtDateTime,
   genRedeemCode,
@@ -24,6 +25,35 @@ import {
 import { originOk } from '../lib/auth'
 import { AdminLayout, Icon, noticeFrom, withMsg } from '../lib/layout'
 import { recomputeCardStock } from '../lib/shop'
+import {
+  audit,
+  bumpCacheVersion,
+  clientIp,
+  createAuthToken,
+  deleteKeys,
+  findOrphanImages,
+  fmtDatetimeLocal,
+  imageSize,
+  listBackups,
+  notifyStockAlerts,
+  parseDatetimeLocal,
+  runBackup,
+  runMaintenance,
+  sendMail,
+} from '../lib/ops'
+
+/** Request-scoped helpers for admin routes. */
+function ipOf(c: any): string {
+  return clientIp(c)
+}
+function ctxOf(c: any): { waitUntil?: (p: Promise<unknown>) => void } | undefined {
+  try {
+    const x = c.executionCtx
+    return x ? { waitUntil: (p: Promise<unknown>) => x.waitUntil(p) } : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** 侧栏计数徽标：文章总数 / 在售商品 / 未用兑换码 / 订单总数 */
 async function navCounts(db: D1Database): Promise<NavCounts> {
@@ -33,7 +63,8 @@ async function navCounts(db: D1Database): Promise<NavCounts> {
          (SELECT COUNT(*) FROM posts) AS posts,
          (SELECT COUNT(*) FROM products WHERE status = 'active') AS products,
          (SELECT COUNT(*) FROM redeem_codes WHERE status = 'unused') AS codes,
-         (SELECT COUNT(*) FROM orders) AS orders`,
+         (SELECT COUNT(*) FROM orders) AS orders,
+         (SELECT COUNT(*) FROM comments WHERE status = 'pending') AS comments`,
     )
     .first<NavCounts>()
   return {
@@ -41,6 +72,7 @@ async function navCounts(db: D1Database): Promise<NavCounts> {
     products: row?.products ?? 0,
     codes: row?.codes ?? 0,
     orders: row?.orders ?? 0,
+    comments: row?.comments ?? 0,
   }
 }
 
@@ -122,14 +154,32 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const yyyy = d.getUTCFullYear()
     const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
     const key = `img/${yyyy}/${mm}/${randomString('abcdefghijklmnopqrstuvwxyz0123456789', 20)}.${ext}`
+    let bytes: ArrayBuffer
     try {
-      await bucket.put(key, await blob.arrayBuffer(), {
+      bytes = await blob.arrayBuffer()
+    } catch {
+      return c.json({ ok: false, error: '读取文件失败' }, 400)
+    }
+    try {
+      await bucket.put(key, bytes, {
         httpMetadata: { contentType: mime, cacheControl: 'public, max-age=31536000, immutable' },
       })
     } catch (e) {
       return c.json({ ok: false, error: `上传到 R2 失败：${e instanceof Error ? e.message : String(e)}` }, 500)
     }
-    return c.json({ ok: true, url: `/${key}`, key, size: blob.size, type: mime })
+    const dim = imageSize(new Uint8Array(bytes), mime)
+    try {
+      const now = nowIso()
+      await c.env.DB.prepare(
+        `INSERT INTO image_meta (key, alt, width, height, size, mime, created_at, updated_at) VALUES (?, '', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET width = excluded.width, height = excluded.height, size = excluded.size, mime = excluded.mime, updated_at = excluded.updated_at`,
+      )
+        .bind(key, dim.width, dim.height, blob.size, mime, now, now)
+        .run()
+    } catch {
+      // 元数据失败不影响上传
+    }
+    return c.json({ ok: true, url: `/${key}`, key, size: blob.size, type: mime, width: dim.width, height: dim.height })
   })
 
   // ---------- Image library (Cloudflare R2) ----------
@@ -141,7 +191,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const monthRaw = c.req.query('month') || ''
     const month = /^\d{4}-\d{2}$/.test(monthRaw) ? monthRaw : ''
     const cursor = c.req.query('cursor') || ''
-    type ImgItem = { key: string; name: string; url: string; size: number; uploaded: string }
+    type ImgItem = { key: string; name: string; url: string; size: number; uploaded: string; alt?: string; width?: number; height?: number }
+    let metaMap = new Map<string, { alt: string; width: number; height: number }>()
+    try {
+      const { results: metas } = await db.prepare('SELECT key, alt, width, height FROM image_meta').all<{ key: string; alt: string; width: number; height: number }>()
+      metaMap = new Map((metas ?? []).map((m) => [m.key, m]))
+    } catch {
+      // ignore
+    }
     let items: ImgItem[] = []
     let cursorNext = ''
     let months: Array<{ key: string; count: number }> = []
@@ -168,6 +225,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         url: `/${o.key}`,
         size: Number(o.size || 0),
         uploaded: o.uploaded instanceof Date ? o.uploaded.toISOString() : String(o.uploaded || ''),
+        alt: metaMap.get(o.key)?.alt || '',
+        width: metaMap.get(o.key)?.width || 0,
+        height: metaMap.get(o.key)?.height || 0,
       }))
     }
     return c.html(
@@ -186,6 +246,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         counts={c.get('nav')}
         ok={ok}
         err={err}
+        nonce={c.get('nonce')}
       />,
     )
   })
@@ -200,7 +261,31 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!bucket) return c.redirect(withMsg(safeBack, 'err', '图片存储未启用'))
     if (!/^img\/[A-Za-z0-9/_.-]+$/.test(key) || key.includes('..')) return c.redirect(withMsg(safeBack, 'err', '图片路径不合法'))
     await bucket.delete(key)
+    try {
+      await c.env.DB.prepare('DELETE FROM image_meta WHERE key = ?').bind(key).run()
+    } catch {
+      // ignore
+    }
+    await audit(c.env.DB, c.get('user') as User, 'image_delete', key, '', ipOf(c))
     return c.redirect(withMsg(safeBack, 'ok', '图片已删除'))
+  })
+
+  // 编辑图片 alt 文本（前台 <img alt> 与后台说明都读它）
+  app.post('/admin/images/alt', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const form = await c.req.parseBody()
+    const key = str(form.key)
+    const alt = str(form.alt).trim().slice(0, 160)
+    const back = safeBack(str(form.back), '/admin/images')
+    if (!/^img\/[A-Za-z0-9/_.-]+$/.test(key) || key.includes('..')) return c.redirect(withMsg(back, 'err', '图片路径不合法'))
+    const now = nowIso()
+    await c.env.DB.prepare(
+      `INSERT INTO image_meta (key, alt, created_at, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET alt = excluded.alt, updated_at = excluded.updated_at`,
+    )
+      .bind(key, alt, now, now)
+      .run()
+    return c.redirect(withMsg(back, 'ok', '已保存图片说明（alt）'))
   })
 
   // ---------- Dashboard ----------
@@ -229,7 +314,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
              (SELECT COUNT(*) FROM code_batches) AS batches,
              (SELECT COUNT(*) FROM orders) AS orders,
              (SELECT COUNT(*) FROM orders WHERE created_at >= ?) AS orders_today,
-             (SELECT COUNT(*) FROM orders WHERE status != 'delivered') AS pending_orders,
+             (SELECT COUNT(*) FROM orders WHERE status NOT IN ('delivered', 'refunded')) AS pending_orders,
+             (SELECT COUNT(*) FROM posts WHERE status = 'scheduled') AS scheduled,
+             (SELECT COUNT(*) FROM comments WHERE status = 'pending') AS pending_comments,
              (SELECT COUNT(*) FROM users) AS users,
              (SELECT COUNT(*) FROM users WHERE created_at >= ?) AS users_week`,
         )
@@ -241,7 +328,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .all<any>()
     const today = beijingToday()
     return c.html(
-      <AdminLayout title="概览" settings={settings} user={c.get('user')} tab="dashboard" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="概览" settings={settings} user={c.get('user')} tab="dashboard" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>概览</h1>
@@ -304,7 +391,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                         <td>{o.product_title}</td>
                         <td>{o.points_cost}</td>
                         <td>
-                          <span class={`badge ${o.status === 'delivered' ? 'ok' : ''}`}>{o.status === 'delivered' ? '已发货' : '处理中'}</span>
+                          <span class={`badge ${o.status === 'delivered' ? 'ok' : o.status === 'refunded' ? 'bad' : ''}`}>{o.status === 'delivered' ? '已发货' : o.status === 'refunded' ? '已退款' : '处理中'}</span>
                         </td>
                       </tr>
                     ))}
@@ -330,6 +417,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                 <li><a href="/admin/orders">待处理订单</a><b class={n('pending_orders') === 0 ? 'zero' : ''}>{n('pending_orders')}</b></li>
                 <li><a href="/admin/products?status=soldout">库存不足商品</a><b class={n('soldout') === 0 ? 'zero' : ''}>{n('soldout')}</b></li>
                 <li><a href="/admin/posts?status=draft">草稿未发布</a><b class={n('drafts') === 0 ? 'zero' : ''}>{n('drafts')} 篇</b></li>
+                <li><a href="/admin/posts?status=scheduled">定时待发布</a><b class={n('scheduled') === 0 ? 'zero' : ''}>{n('scheduled')} 篇</b></li>
+                <li><a href="/admin/comments">待审核评论</a><b class={n('pending_comments') === 0 ? 'zero' : ''}>{n('pending_comments')}</b></li>
                 <li><a href="/admin/codes">未使用兑换码</a><b class={n('codes') === 0 ? 'zero' : ''}>{n('codes')}</b></li>
               </ul>
             </section>
@@ -344,7 +433,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const statusFilter = c.req.query('status') === 'published' || c.req.query('status') === 'draft' ? (c.req.query('status') as string) : ''
+    const rawStatus = c.req.query('status') || ''
+    const statusFilter = ['published', 'draft', 'scheduled'].includes(rawStatus) ? rawStatus : ''
     const q = (c.req.query('q') || '').trim()
     const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
     const categoryList = cats ?? []
@@ -364,12 +454,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       )
       .bind(...binds)
       .all<Post>()
-    const counts = { all: 0, published: 0, draft: 0 }
+    const counts = { all: 0, published: 0, draft: 0, scheduled: 0 }
     const { results: countRows } = await db.prepare('SELECT status, COUNT(*) AS n FROM posts GROUP BY status').all<{ status: string; n: number }>()
     for (const r of countRows ?? []) {
       counts.all += r.n
       if (r.status === 'published') counts.published = r.n
       if (r.status === 'draft') counts.draft = r.n
+      if (r.status === 'scheduled') counts.scheduled = r.n
     }
     const tabHref = (st: string) => {
       const params = new URLSearchParams()
@@ -385,11 +476,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (q) here.set('q', q)
     const back = `/admin/posts${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
-      <AdminLayout title="文章管理" settings={settings} user={c.get('user')} tab="posts" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="文章管理" settings={settings} user={c.get('user')} tab="posts" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>文章管理</h1>
-            <p>共 {counts.all} 篇 · 已发布 {counts.published} · 草稿 {counts.draft}。置顶文章会排在首页和博客列表最前。</p>
+            <p>共 {counts.all} 篇 · 已发布 {counts.published} · 定时 {counts.scheduled} · 草稿 {counts.draft}。置顶文章会排在首页和博客列表最前。</p>
           </div>
           <a class="btn" href="/admin/posts/new"><Icon name="plus" class="ic ic-sm" />写文章</a>
         </div>
@@ -397,6 +488,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <div class="tabs">
             <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
             <a class={`tab ${statusFilter === 'published' ? 'active' : ''}`} href={tabHref('published')}>已发布 <span class="count">{counts.published}</span></a>
+            <a class={`tab ${statusFilter === 'scheduled' ? 'active' : ''}`} href={tabHref('scheduled')}>定时 <span class="count">{counts.scheduled}</span></a>
             <a class={`tab ${statusFilter === 'draft' ? 'active' : ''}`} href={tabHref('draft')}>草稿 <span class="count">{counts.draft}</span></a>
           </div>
           <form method="get" action="/admin/posts" class="search-form" role="search">
@@ -429,12 +521,18 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                       <div class="muted small">/{p.slug}</div>
                     </td>
                     <td>{p.category_name ? <a class="tag" href={`/admin/posts?category=${encodeURIComponent(p.category_slug || '')}`}>{p.category_name}</a> : <span class="muted">未分类</span>}</td>
-                    <td><span class={`badge ${p.status === 'published' ? 'ok' : ''}`}>{p.status === 'published' ? '已发布' : '草稿'}</span></td>
+                    <td>
+                      <span class={`badge ${p.status === 'published' ? 'ok' : p.status === 'scheduled' ? 'warn' : ''}`}>
+                        {p.status === 'published' ? '已发布' : p.status === 'scheduled' ? '定时' : '草稿'}
+                      </span>
+                      {p.status === 'scheduled' && p.publish_at ? <div class="muted small">{fmtDateTime(p.publish_at)}</div> : null}
+                    </td>
                     <td>{p.tags}</td>
                     <td>{p.views}</td>
                     <td>{fmtDate(p.published_at || p.created_at)}</td>
                     <td class="actions">
                       <a class="btn btn-sm ghost" href={`/admin/posts/${p.id}/edit`}>编辑</a>
+                      {p.status !== 'published' && p.preview_token ? <a class="btn btn-sm ghost" href={`/blog/${encodeURIComponent(p.slug)}?preview=${encodeURIComponent(p.preview_token)}`} target="_blank" rel="noopener">预览</a> : null}
                       <form method="post" action={`/admin/posts/${p.id}/pin`} class="inline-form">
                         <input type="hidden" name="back" value={back} />
                         <button class="btn btn-sm ghost" type="submit">{p.pinned ? '取消置顶' : '置顶'}</button>
@@ -464,7 +562,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} />)
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} />)
   })
 
   app.get('/admin/posts/:id/edit', async (c) => {
@@ -474,18 +572,21 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} />)
+    const revCount = (await db.prepare('SELECT COUNT(*) AS n FROM post_revisions WHERE post_id = ?').bind(post.id).first<{ n: number }>())?.n ?? 0
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} revCount={revCount} />)
   })
 
   app.post('/admin/posts/save', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
+    const user = c.get('user') as User
     const form = await c.req.parseBody()
     const id = toInt(form.id)
     const title = str(form.title).trim()
     const content = str(form.content)
     if (!title) return c.redirect(withMsg(id ? `/admin/posts/${id}/edit` : '/admin/posts/new', 'err', '标题不能为空'))
-    const status = str(form.status) === 'published' ? 'published' : 'draft'
+    const statusRaw = str(form.status)
+    let status = statusRaw === 'published' ? 'published' : statusRaw === 'scheduled' ? 'scheduled' : 'draft'
     const tags = parseTags(str(form.tags)).join(',')
     const excerpt = str(form.excerpt).trim() || truncate(plainText(content), 120)
     const cover = str(form.cover).trim()
@@ -495,29 +596,142 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const categoryId = catRow ? catRow.id : null
     const now = nowIso()
     const slugInput = str(form.slug).trim() || title
+    let publishAt = parseDatetimeLocal(str(form.publish_at))
+    if (status === 'scheduled') {
+      if (!publishAt) return c.redirect(withMsg(id ? `/admin/posts/${id}/edit` : '/admin/posts/new', 'err', '定时发布需要填写发布时间'))
+      if (publishAt <= now) {
+        status = 'published'
+        publishAt = null
+      }
+    } else {
+      publishAt = null
+    }
+    const previewTokenOf = (existing?: string | null) => existing || randomString('abcdefghijklmnopqrstuvwxyz0123456789', 24)
     if (id) {
       const existing = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(id).first<Post>()
       if (!existing) return c.notFound()
       const slug = await uniqueSlug(db, 'posts', slugInput || existing.slug, id)
       const publishedAt = status === 'published' ? existing.published_at || now : existing.published_at
+      const previewToken = previewTokenOf(existing.preview_token)
+      // 先备份当前版本，再写入新内容；只保留最近 20 个历史版本
       await db
-        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, pinned = ?, category_id = ?, published_at = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, excerpt, content, cover, tags, status, pinned, categoryId, publishedAt, now, id)
+        .prepare('INSERT INTO post_revisions (post_id, title, excerpt, content, tags, cover, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(id, existing.title, existing.excerpt || '', existing.content || '', existing.tags || '', existing.cover || '', user.id, now)
         .run()
-      return c.redirect(withMsg('/admin/posts', 'ok', '文章已更新'))
+      await db
+        .prepare('DELETE FROM post_revisions WHERE post_id = ? AND id NOT IN (SELECT id FROM post_revisions WHERE post_id = ? ORDER BY id DESC LIMIT 20)')
+        .bind(id, id)
+        .run()
+      await db
+        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, pinned = ?, category_id = ?, published_at = ?, publish_at = ?, preview_token = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, excerpt, content, cover, tags, status, pinned, categoryId, publishedAt, publishAt, previewToken, now, id)
+        .run()
+      await bumpCacheVersion(db)
+      await audit(db, user, 'post_save', `post:${id}`, `${title}（${status}）`, ipOf(c))
+      const okMsg = status === 'scheduled' ? `文章已保存并定时发布：${fmtDateTime(publishAt)}` : '文章已更新'
+      return c.redirect(withMsg(`/admin/posts/${id}/edit`, 'ok', okMsg))
     }
     const slug = await uniqueSlug(db, 'posts', slugInput || genSlug('post'))
+    const previewToken = previewTokenOf(null)
+    const created = await db
+      .prepare(
+        'INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, category_id, published_at, publish_at, preview_token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+      )
+      .bind(slug, title, excerpt, content, cover, tags, status, pinned, categoryId, status === 'published' ? now : null, publishAt, previewToken, now, now)
+      .first<{ id: number }>()
+    await bumpCacheVersion(db)
+    await audit(db, user, 'post_create', `post:${created?.id ?? 0}`, `${title}（${status}）`, ipOf(c))
+    const okMsg = status === 'scheduled' ? `文章已保存，将在 ${fmtDateTime(publishAt)} 自动发布` : '文章已创建，可在下方复制预览链接分享草稿'
+    return c.redirect(withMsg(`/admin/posts/${created?.id ?? 0}/edit`, 'ok', okMsg))
+  })
+
+  app.get('/admin/posts/:id/revisions', async (c) => {
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const post = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(id).first<Post>()
+    if (!post) return c.notFound()
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const { results: revs } = await db
+      .prepare('SELECT r.*, u.email AS editor FROM post_revisions r LEFT JOIN users u ON u.id = r.created_by WHERE r.post_id = ? ORDER BY r.id DESC LIMIT 30')
+      .bind(id)
+      .all<{ id: number; title: string; excerpt: string; content: string; tags: string; cover: string; created_by: number | null; created_at: string; editor: string | null }>()
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title={`版本历史 · ${post.title}`} settings={settings} user={c.get('user')} tab="posts" ok={ok} err={err} counts={c.get('nav')}>
+        <a class="back" href={`/admin/posts/${id}/edit`}>← 返回编辑文章</a>
+        <div class="page-head">
+          <h1>版本历史</h1>
+          <p>每次保存文章前会自动备份旧版本，最多保留最近 20 个版本。当前版本约 {plainText(post.content || '').length} 字。</p>
+        </div>
+        {revs.length === 0 ? <p class="empty">还没有历史版本，修改并保存文章后会自动生成。</p> : (
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>保存时间</th><th>标题</th><th>内容摘要</th><th>字数</th><th>编辑者</th><th>操作</th></tr></thead>
+              <tbody>
+                {revs.map((rv) => (
+                  <tr>
+                    <td>{fmtDateTime(rv.created_at)}</td>
+                    <td>{rv.title}</td>
+                    <td class="muted small">{truncate(plainText(rv.content || ''), 40)}</td>
+                    <td>{plainText(rv.content || '').length}</td>
+                    <td>{rv.editor || '—'}</td>
+                    <td>
+                      <form method="post" action={`/admin/posts/${id}/revisions/${rv.id}/restore`} class="inline-form" data-confirm="用这个版本覆盖当前文章？当前内容会先保存为一个新的历史版本。">
+                        <button class="btn btn-sm ghost" type="submit">恢复此版本</button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </AdminLayout>,
+    )
+  })
+
+  app.post('/admin/posts/:id/revisions/:rid/restore', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const rid = toInt(c.req.param('rid'))
+    const user = c.get('user') as User
+    const post = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(id).first<Post>()
+    const rv = await db
+      .prepare('SELECT * FROM post_revisions WHERE id = ? AND post_id = ?')
+      .bind(rid, id)
+      .first<{ id: number; title: string; excerpt: string; content: string; tags: string; cover: string }>()
+    if (!post || !rv) return c.notFound()
+    const now = nowIso()
     await db
-      .prepare('INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, category_id, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(slug, title, excerpt, content, cover, tags, status, pinned, categoryId, status === 'published' ? now : null, now, now)
+      .prepare('INSERT INTO post_revisions (post_id, title, excerpt, content, tags, cover, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, post.title, post.excerpt || '', post.content || '', post.tags || '', post.cover || '', user.id, now)
       .run()
-    return c.redirect(withMsg('/admin/posts', 'ok', '文章已创建'))
+    await db
+      .prepare('UPDATE posts SET title = ?, excerpt = ?, content = ?, tags = ?, cover = ?, updated_at = ? WHERE id = ?')
+      .bind(rv.title, rv.excerpt, rv.content, rv.tags, rv.cover, now, id)
+      .run()
+    await bumpCacheVersion(db)
+    await audit(db, user, 'post_restore', `post:${id}`, `revision:${rid}`, ipOf(c))
+    return c.redirect(withMsg(`/admin/posts/${id}/edit`, 'ok', '已恢复到所选版本，当前内容已保存为新的历史版本'))
   })
 
   app.post('/admin/posts/:id/delete', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
     const form = await c.req.parseBody()
-    await c.env.DB.prepare('DELETE FROM posts WHERE id = ?').bind(toInt(c.req.param('id'))).run()
+    const id = toInt(c.req.param('id'))
+    const post = await db.prepare('SELECT id, title FROM posts WHERE id = ?').bind(id).first<{ id: number; title: string }>()
+    if (post) {
+      await db.batch([
+        db.prepare('DELETE FROM post_revisions WHERE post_id = ?').bind(id),
+        db.prepare('DELETE FROM comments WHERE post_id = ?').bind(id),
+        db.prepare('DELETE FROM post_views WHERE post_id = ?').bind(id),
+        db.prepare('DELETE FROM posts WHERE id = ?').bind(id),
+      ])
+      await bumpCacheVersion(db)
+      await audit(db, c.get('user') as User, 'post_delete', `post:${id}`, post.title, ipOf(c))
+    }
     return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', '文章已删除'))
   })
 
@@ -530,6 +744,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!post) return c.notFound()
     const next = post.pinned ? 0 : 1
     await db.prepare('UPDATE posts SET pinned = ?, updated_at = ? WHERE id = ?').bind(next, nowIso(), id).run()
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'post_pin', `post:${id}`, next ? 'pin' : 'unpin', ipOf(c))
     return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', next ? '文章已置顶' : '已取消置顶'))
   })
 
@@ -544,6 +760,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const now = nowIso()
     const publishedAt = next === 'published' ? post.published_at || now : post.published_at
     await db.prepare('UPDATE posts SET status = ?, published_at = ?, updated_at = ? WHERE id = ?').bind(next, publishedAt, now, id).run()
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'post_status', `post:${id}`, next, ipOf(c))
     return c.redirect(withMsg(safeBack(str(form.back), '/admin/posts'), 'ok', next === 'published' ? '文章已发布' : '文章已转为草稿'))
   })
 
@@ -561,7 +779,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       )
       .all<Category & { total: number; published: number }>()
     return c.html(
-      <AdminLayout title="分类管理" settings={settings} user={c.get('user')} tab="categories" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="分类管理" settings={settings} user={c.get('user')} tab="categories" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>分类管理</h1>
@@ -601,7 +819,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/categories/new', async (c) => {
     const settings = await getSettings(c.env.DB)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={null} counts={c.get('nav')} ok={ok} err={err} />)
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={null} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} />)
   })
 
   app.get('/admin/categories/:id/edit', async (c) => {
@@ -610,7 +828,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!category) return c.notFound()
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={category} counts={c.get('nav')} ok={ok} err={err} />)
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={category} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} />)
   })
 
   app.post('/admin/categories/save', async (c) => {
@@ -632,6 +850,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         .prepare('UPDATE categories SET name = ?, slug = ?, description = ?, sort = ?, updated_at = ? WHERE id = ?')
         .bind(name, slug, description, sort, now, id)
         .run()
+      await bumpCacheVersion(db)
+      await audit(db, c.get('user') as User, 'category_save', `category:${id}`, name, ipOf(c))
       return c.redirect(withMsg('/admin/categories', 'ok', '分类已更新'))
     }
     const slug = await uniqueSlug(db, 'categories', slugInput || genSlug('category'))
@@ -639,6 +859,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .prepare('INSERT INTO categories (name, slug, description, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
       .bind(name, slug, description, sort, now, now)
       .run()
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'category_create', slug, name, ipOf(c))
     return c.redirect(withMsg('/admin/categories', 'ok', '分类已创建'))
   })
 
@@ -652,6 +874,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       db.prepare('UPDATE posts SET category_id = NULL, updated_at = ? WHERE category_id = ?').bind(nowIso(), id),
       db.prepare('DELETE FROM categories WHERE id = ?').bind(id),
     ])
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'category_delete', `category:${id}`, '', ipOf(c))
     return c.redirect(withMsg('/admin/categories', 'ok', '分类已删除，原文章已转为未分类'))
   })
 
@@ -691,7 +915,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (q) here.set('q', q)
     const back = `/admin/products${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
-      <AdminLayout title="商品管理" settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="商品管理" settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div><h1>商品管理</h1><p>共 {counts.all} 个商品 · 在售 {counts.active} · 已售罄 {counts.soldout} · 下架 {counts.hidden}。卡密类商品库存由可用卡密数量自动计算。</p></div>
           <a class="btn" href="/admin/products/new"><Icon name="plus" class="ic ic-sm" />新建商品</a>
@@ -746,7 +970,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/products/new', async (c) => {
     const settings = await getSettings(c.env.DB)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={null} counts={c.get('nav')} ok={ok} err={err} />)
+    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={null} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} />)
   })
 
   app.get('/admin/products/:id/edit', async (c) => {
@@ -755,7 +979,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!product) return c.notFound()
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={product} counts={c.get('nav')} ok={ok} err={err} />)
+    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={product} counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} />)
   })
 
   app.post('/admin/products/save', async (c) => {
@@ -774,24 +998,33 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const deliveryText = str(form.delivery_text)
     const sort = toInt(form.sort)
     const stockInput = toInt(form.stock, -1)
+    const category = str(form.category).trim().slice(0, 40)
+    const limitPerUser = Math.max(0, toInt(form.limit_per_user, 0))
     const now = nowIso()
     const slugInput = str(form.slug).trim() || title
+    const user = c.get('user') as User
     if (id) {
       const existing = await db.prepare('SELECT * FROM products WHERE id = ?').bind(id).first<Product>()
       if (!existing) return c.notFound()
       const slug = await uniqueSlug(db, 'products', slugInput || existing.slug, id)
       await db
-        .prepare('UPDATE products SET title = ?, slug = ?, summary = ?, description = ?, cover = ?, price_points = ?, delivery_type = ?, delivery_text = ?, stock = ?, status = ?, sort = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, summary, description, cover, price, deliveryType, deliveryText, stockInput, status, sort, now, id)
+        .prepare('UPDATE products SET title = ?, slug = ?, summary = ?, description = ?, cover = ?, price_points = ?, delivery_type = ?, delivery_text = ?, stock = ?, status = ?, sort = ?, category = ?, limit_per_user = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, summary, description, cover, price, deliveryType, deliveryText, stockInput, status, sort, category, limitPerUser, now, id)
         .run()
       await recomputeCardStock(db, id)
+      await bumpCacheVersion(db)
+      await audit(db, user, 'product_save', `product:${id}`, `${title}（${price} 积分）`, ipOf(c))
+      const fresh = await db.prepare('SELECT stock FROM products WHERE id = ?').bind(id).first<{ stock: number }>()
+      if (fresh && fresh.stock > 0) await notifyStockAlerts(c.env, db, { productId: id, ctx: ctxOf(c) })
       return c.redirect(withMsg('/admin/products', 'ok', '商品已更新'))
     }
     const slug = await uniqueSlug(db, 'products', slugInput || genSlug('product'))
-    await db
-      .prepare('INSERT INTO products (slug, title, summary, description, cover, price_points, stock, delivery_type, delivery_text, status, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(slug, title, summary, description, cover, price, stockInput, deliveryType, deliveryText, status, sort, now, now)
-      .run()
+    const created = await db
+      .prepare('INSERT INTO products (slug, title, summary, description, cover, price_points, stock, delivery_type, delivery_text, status, sort, category, limit_per_user, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+      .bind(slug, title, summary, description, cover, price, stockInput, deliveryType, deliveryText, status, sort, category, limitPerUser, now, now)
+      .first<{ id: number }>()
+    await bumpCacheVersion(db)
+    await audit(db, user, 'product_create', `product:${created?.id ?? 0}`, title, ipOf(c))
     return c.redirect(withMsg('/admin/products', 'ok', '商品已创建，可继续添加卡密'))
   })
 
@@ -804,6 +1037,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!product) return c.notFound()
     const next = str(form.status) === 'hidden' ? 'hidden' : 'active'
     await db.prepare('UPDATE products SET status = ?, updated_at = ? WHERE id = ?').bind(next, nowIso(), id).run()
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'product_status', `product:${id}`, next, ipOf(c))
     return c.redirect(withMsg(safeBack(str(form.back), '/admin/products'), 'ok', next === 'active' ? '商品已上架' : '商品已下架'))
   })
 
@@ -811,10 +1046,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
     const id = toInt(c.req.param('id'))
+    const product = await db.prepare('SELECT title FROM products WHERE id = ?').bind(id).first<{ title: string }>()
     await db.batch([
       db.prepare('DELETE FROM product_cards WHERE product_id = ?').bind(id),
+      db.prepare('DELETE FROM stock_alerts WHERE product_id = ?').bind(id),
       db.prepare('DELETE FROM products WHERE id = ?').bind(id),
     ])
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'product_delete', `product:${id}`, product?.title || '', ipOf(c))
     return c.redirect(withMsg('/admin/products', 'ok', '商品已删除'))
   })
 
@@ -834,7 +1073,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .bind(id)
       .first<{ available: number | null; sold: number | null; disabled: number | null }>()
     return c.html(
-      <AdminLayout title={`卡密 · ${product.title}`} settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title={`卡密 · ${product.title}`} settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
         <a class="back" href="/admin/products">← 返回商品管理</a>
         <div class="page-head row-between">
           <div>
@@ -902,6 +1141,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       await db.batch(stmts)
     }
     await recomputeCardStock(db, id)
+    if (fresh.length) {
+      await bumpCacheVersion(db)
+      await audit(db, c.get('user') as User, 'cards_import', `product:${id}`, `+${fresh.length}`, ipOf(c))
+      await notifyStockAlerts(c.env, db, { productId: id, ctx: ctxOf(c) })
+    }
     return c.redirect(withMsg(`/admin/products/${id}/cards`, 'ok', `导入成功 ${fresh.length} 条${lines.length > fresh.length ? `，跳过重复 ${lines.length - fresh.length} 条` : ''}`))
   })
 
@@ -937,6 +1181,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (card.status === 'sold') return c.redirect(withMsg(`/admin/products/${card.product_id}/cards`, 'err', '已售出的卡密不能删除'))
     await db.prepare('DELETE FROM product_cards WHERE id = ?').bind(card.id).run()
     await recomputeCardStock(db, card.product_id)
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, 'card_delete', `card:${card.id}`, `product:${card.product_id}`, ipOf(c))
     return c.redirect(withMsg(`/admin/products/${card.product_id}/cards`, 'ok', '卡密已删除'))
   })
 
@@ -955,7 +1201,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       )
       .all<CodeBatch & { total: number; used: number; expires_at: string | null }>()
     return c.html(
-      <AdminLayout title="兑换码" settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="兑换码" settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head">
           <h1>兑换码管理</h1>
           <p>生成积分兑换码 → 导出 CSV → 在闲鱼等渠道售卖 → 用户到个人中心兑换积分。</p>
@@ -1026,6 +1272,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       db.prepare('INSERT INTO redeem_codes (code, batch_id, points, status, expires_at, created_at) VALUES (?, ?, ?, \'unused\', ?, ?)').bind(code, batchId, points, expiresAt, now),
     )
     await db.batch(stmts)
+    await audit(db, user, 'codes_generate', `batch:${batchId}`, `${name} × ${quantity}（${points} 积分/码）`, ipOf(c))
     return c.redirect(withMsg(`/admin/codes/batch/${batchId}`, 'ok', `已生成 ${quantity} 个兑换码`))
   })
 
@@ -1041,7 +1288,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .bind(id)
       .all<RedeemCode & { used_email: string | null }>()
     return c.html(
-      <AdminLayout title={`兑换码 · ${batch.name}`} settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title={`兑换码 · ${batch.name}`} settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
         <a class="back" href="/admin/codes">← 返回兑换码管理</a>
         <div class="page-head row-between">
           <div>
@@ -1106,24 +1353,110 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const id = toInt(c.req.param('id'))
     const res = await db.prepare("UPDATE redeem_codes SET status = 'disabled' WHERE batch_id = ? AND status = 'unused'").bind(id).run()
+    await audit(db, c.get('user') as User, 'codes_revoke', `batch:${id}`, `停用 ${res.meta.changes ?? 0} 个`, ipOf(c))
     return c.redirect(withMsg('/admin/codes', 'ok', `已停用 ${res.meta.changes ?? 0} 个未使用兑换码`))
   })
 
   // ---------- Orders ----------
+  const ORDER_PAGE_SIZE = 50
+  const buildOrderQuery = (c: any) => {
+    const q = str(c.req.query('q')).trim()
+    const status = str(c.req.query('status')).trim()
+    const from = str(c.req.query('from')).trim()
+    const to = str(c.req.query('to')).trim()
+    const where: string[] = ['1 = 1']
+    const binds: Array<string | number> = []
+    if (status === 'pending') where.push("o.status NOT IN ('delivered','refunded')")
+    else if (status === 'delivered' || status === 'refunded') {
+      where.push('o.status = ?')
+      binds.push(status)
+    }
+    if (q) {
+      where.push('(o.order_no LIKE ? OR o.product_title LIKE ? OR u.email LIKE ? OR o.coupon_code LIKE ?)')
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(from)) {
+      const d = new Date(`${from}T00:00:00+08:00`)
+      if (!Number.isNaN(d.getTime())) {
+        where.push('o.created_at >= ?')
+        binds.push(d.toISOString())
+      }
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      const e = endOfDay(to)
+      if (e) {
+        where.push('o.created_at <= ?')
+        binds.push(e)
+      }
+    }
+    return { q, status, from, to, whereSql: where.join(' AND '), binds }
+  }
+
   app.get('/admin/orders', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const f = buildOrderQuery(c)
+    const page = Math.max(1, toInt(c.req.query('page'), 1))
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE ${f.whereSql}`).bind(...f.binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / ORDER_PAGE_SIZE))
+    const safePage = Math.min(page, totalPages)
     const { results: orders } = await db
-      .prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 300')
+      .prepare(
+        `SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id
+         WHERE ${f.whereSql} ORDER BY o.id DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(...f.binds, ORDER_PAGE_SIZE, (safePage - 1) * ORDER_PAGE_SIZE)
       .all<any>()
+    const sumRow = await db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN o.status != 'refunded' THEN o.points_cost ELSE 0 END), 0) AS points,
+                COALESCE(SUM(CASE WHEN o.status = 'refunded' THEN 1 ELSE 0 END), 0) AS refunded
+         FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE ${f.whereSql}`,
+      )
+      .bind(...f.binds)
+      .first<{ points: number; refunded: number }>()
+    const qsOf = (pageNum: number) => {
+      const sp = new URLSearchParams()
+      if (f.q) sp.set('q', f.q)
+      if (f.status) sp.set('status', f.status)
+      if (f.from) sp.set('from', f.from)
+      if (f.to) sp.set('to', f.to)
+      if (pageNum > 1) sp.set('page', String(pageNum))
+      const qs = sp.toString()
+      return `/admin/orders${qs ? `?${qs}` : ''}`
+    }
+    const here = qsOf(safePage)
+    const exportSp = new URLSearchParams()
+    if (f.q) exportSp.set('q', f.q)
+    if (f.status) exportSp.set('status', f.status)
+    if (f.from) exportSp.set('from', f.from)
+    if (f.to) exportSp.set('to', f.to)
     return c.html(
-      <AdminLayout title="订单管理" settings={settings} user={c.get('user')} tab="orders" ok={ok} err={err} counts={c.get('nav')}>
-        <div class="page-head"><h1>订单管理</h1><p>最近 300 笔订单。</p></div>
-        {orders.length === 0 ? <p class="empty">还没有订单。</p> : (
+      <AdminLayout nonce={c.get('nonce')} title="订单管理" settings={settings} user={c.get('user')} tab="orders" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head row-between">
+          <div>
+            <h1>订单管理</h1>
+            <p>共 {total} 笔订单 · 实收积分 {Number(sumRow?.points || 0)} · 已退款 {Number(sumRow?.refunded || 0)} 笔。可补发交付邮件，或退积分（订单标记为已退款）。</p>
+          </div>
+          <a class="btn ghost" href={`/admin/orders/export.csv${exportSp.toString() ? `?${exportSp.toString()}` : ''}`}>导出 CSV</a>
+        </div>
+        <form method="get" action="/admin/orders" class="search-form order-filter" role="search">
+          <select name="status" aria-label="按状态筛选">
+            <option value="" selected={!f.status}>全部状态</option>
+            <option value="delivered" selected={f.status === 'delivered'}>已发货</option>
+            <option value="refunded" selected={f.status === 'refunded'}>已退款</option>
+            <option value="pending" selected={f.status === 'pending'}>待处理</option>
+          </select>
+          <input type="date" name="from" value={f.from} aria-label="开始日期" autocomplete="off" />
+          <input type="date" name="to" value={f.to} aria-label="结束日期" autocomplete="off" />
+          <input type="search" name="q" value={f.q} placeholder="订单号 / 商品 / 用户邮箱 / 优惠券…" aria-label="搜索订单" autocomplete="off" enterkeyhint="search" />
+          <button class="btn btn-sm ghost" type="submit">筛选</button>
+        </form>
+        {orders.length === 0 ? <p class="empty">{f.q || f.status || f.from || f.to ? '没有符合条件的订单。' : '还没有订单。'}</p> : (
           <div class="table-wrap">
             <table class="table">
-              <thead><tr><th>时间</th><th>订单号</th><th>用户</th><th>商品</th><th>积分</th><th>交付内容</th></tr></thead>
+              <thead><tr><th>时间</th><th>订单号</th><th>用户</th><th>商品</th><th>积分</th><th>状态</th><th>交付内容</th><th>操作</th></tr></thead>
               <tbody>
                 {orders.map((o: any) => (
                   <tr>
@@ -1131,16 +1464,130 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                     <td><code>{o.order_no}</code></td>
                     <td>{o.email || `#${o.user_id}`}</td>
                     <td>{o.product_title}</td>
-                    <td>{o.points_cost}</td>
-                    <td><code class="small">{truncate(o.delivery_content, 60)}</code></td>
+                    <td>
+                      {o.points_cost}
+                      {Number(o.discount_points || 0) > 0 ? <div class="muted small">原价 {Number(o.points_cost) + Number(o.discount_points)} · 券 {o.coupon_code} -{o.discount_points}</div> : null}
+                    </td>
+                    <td>
+                      <span class={`badge ${o.status === 'delivered' ? 'ok' : o.status === 'refunded' ? 'bad' : ''}`}>{o.status === 'delivered' ? '已发货' : o.status === 'refunded' ? '已退款' : '处理中'}</span>
+                      {o.refunded_at ? <div class="muted small">{fmtDateTime(o.refunded_at)}{o.refund_note ? ` · ${o.refund_note}` : ''}</div> : null}
+                    </td>
+                    <td>
+                      <details class="order-delivery">
+                        <summary>{truncate(o.delivery_content, 18)}</summary>
+                        <pre class="code-box">{o.delivery_content}</pre>
+                      </details>
+                    </td>
+                    <td class="actions">
+                      <form method="post" action={`/admin/orders/${o.id}/resend`} class="inline-form">
+                        <input type="hidden" name="back" value={here} />
+                        <button class="btn btn-sm ghost" type="submit">补发邮件</button>
+                      </form>
+                      {o.status !== 'refunded' ? (
+                        <form method="post" action={`/admin/orders/${o.id}/refund`} class="inline-form" data-confirm="确定为该订单退积分？积分会退回用户账户，订单标记为已退款（卡密不会自动回收到库存）。">
+                          <input type="hidden" name="back" value={here} />
+                          <input type="text" name="note" placeholder="退款原因（可选）" maxlength={60} aria-label="退款原因" autocomplete="off" />
+                          <button class="btn btn-sm danger" type="submit">退积分</button>
+                        </form>
+                      ) : null}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+        {totalPages > 1 ? (
+          <nav class="pager" aria-label="分页导航">
+            {safePage > 1 ? <a class="btn ghost btn-sm" href={qsOf(safePage - 1)} rel="prev">← 上一页</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">← 上一页</span>}
+            <span class="pager-info muted small">第 {safePage} / {totalPages} 页</span>
+            {safePage < totalPages ? <a class="btn ghost btn-sm" href={qsOf(safePage + 1)} rel="next">下一页 →</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">下一页 →</span>}
+          </nav>
+        ) : null}
       </AdminLayout>,
     )
+  })
+
+  app.get('/admin/orders/export.csv', async (c) => {
+    const db = c.env.DB
+    const f = buildOrderQuery(c)
+    const { results: orders } = await db
+      .prepare(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE ${f.whereSql} ORDER BY o.id DESC LIMIT 5000`)
+      .bind(...f.binds)
+      .all<any>()
+    const rows = ['订单号,下单时间,用户邮箱,商品,实付积分,优惠券,券抵扣,状态,交付内容,退款时间,退款备注']
+    for (const o of orders ?? []) {
+      rows.push(
+        [o.order_no, o.created_at, o.email || '', o.product_title, o.points_cost, o.coupon_code || '', o.discount_points || 0, o.status, o.delivery_content, o.refunded_at || '', o.refund_note || '']
+          .map(csvCell)
+          .join(','),
+      )
+    }
+    return new Response('\uFEFF' + rows.join('\r\n') + '\r\n', {
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="orders-${bjDay()}.csv"`,
+        'Cache-Control': 'no-store',
+      },
+    })
+  })
+
+  app.post('/admin/orders/:id/resend', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const back = safeBack(str(form.back), '/admin/orders')
+    const id = toInt(c.req.param('id'))
+    const order = await db
+      .prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ?')
+      .bind(id)
+      .first<Order & { email: string | null }>()
+    if (!order) return c.notFound()
+    if (!order.email) return c.redirect(withMsg(back, 'err', '订单用户没有邮箱，无法补发'))
+    if (!c.env.RESEND_API_KEY) return c.redirect(withMsg(back, 'err', '未配置邮件服务（RESEND_API_KEY），无法补发；可直接展开交付内容复制给用户'))
+    const settings = await getSettings(db)
+    const site = settings.site_name || '逆行者AI'
+    const siteUrl = settings.site_url || new URL(c.req.url).origin
+    await sendMail(
+      c.env,
+      order.email,
+      `[${site}] 订单补发：${order.product_title}`,
+      `你好：\n\n这是你在${site}兑换订单的补发通知。\n\n订单号：${order.order_no}\n商品：${order.product_title}\n积分：${order.points_cost}\n\n交付内容：\n${order.delivery_content}\n\n查看订单：${siteUrl}/me\n\n—— ${site}`,
+      ctxOf(c),
+    )
+    await audit(db, c.get('user') as User, 'order_resend', order.order_no, order.email, ipOf(c))
+    return c.redirect(withMsg(back, 'ok', `已向 ${order.email} 补发订单 ${order.order_no} 的交付内容`))
+  })
+
+  app.post('/admin/orders/:id/refund', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const back = safeBack(str(form.back), '/admin/orders')
+    const id = toInt(c.req.param('id'))
+    const admin = c.get('user') as User
+    const note = str(form.note).trim().slice(0, 60) || '管理员退款'
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<Order>()
+    if (!order) return c.notFound()
+    if (order.status === 'refunded') return c.redirect(withMsg(back, 'err', '该订单已经退过积分了'))
+    const now = nowIso()
+    const upd = await db
+      .prepare("UPDATE orders SET status = 'refunded', refunded_at = ?, refund_note = ?, updated_at = ? WHERE id = ? AND status != 'refunded'")
+      .bind(now, note, now, id)
+      .run()
+    if ((upd.meta.changes ?? 0) !== 1) return c.redirect(withMsg(back, 'err', '该订单已经退过积分了'))
+    const refund = Math.max(0, Number(order.points_cost || 0))
+    if (refund > 0) {
+      await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(refund, order.user_id).run()
+      const fresh = await db.prepare('SELECT points FROM users WHERE id = ?').bind(order.user_id).first<{ points: number }>()
+      await db
+        .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'refund', ?, ?, ?)")
+        .bind(order.user_id, refund, fresh?.points ?? 0, order.order_no, `订单退款：${order.product_title}（${note}）`, now)
+        .run()
+    }
+    await bumpCacheVersion(db)
+    await audit(db, admin, 'order_refund', order.order_no, `${refund} 积分 · ${note}`, ipOf(c))
+    return c.redirect(withMsg(back, 'ok', `已退回 ${refund} 积分，订单 ${order.order_no} 标记为已退款`))
   })
 
   // ---------- Users ----------
@@ -1148,15 +1595,25 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const { results: users } = await db
-      .prepare('SELECT id, email, nickname, role, points, created_at, last_login_at FROM users ORDER BY id DESC LIMIT 300')
-      .all<User>()
+    const q = str(c.req.query('q')).trim()
+    const stmt = db.prepare(
+      `SELECT id, email, nickname, role, points, created_at, last_login_at, invite_code, invited_by, totp_enabled FROM users
+       ${q ? 'WHERE email LIKE ? OR nickname LIKE ? OR invite_code LIKE ?' : ''} ORDER BY id DESC LIMIT 300`,
+    )
+    const { results: users } = await (q ? stmt.bind(`%${q}%`, `%${q}%`, `%${q}%`) : stmt).all<User>()
     return c.html(
-      <AdminLayout title="用户管理" settings={settings} user={c.get('user')} tab="users" ok={ok} err={err} counts={c.get('nav')}>
-        <div class="page-head"><h1>用户管理</h1><p>手动调整用户积分（例如线下转账后补发）。</p></div>
+      <AdminLayout nonce={c.get('nonce')} title="用户管理" settings={settings} user={c.get('user')} tab="users" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head">
+          <h1>用户管理</h1>
+          <p>手动调整用户积分（例如线下转账后补发）；也可以为忘记密码的用户生成一次性重置链接（60 分钟内有效，只能使用一次）。</p>
+        </div>
+        <form method="get" action="/admin/users" class="search-form" role="search">
+          <input type="search" name="q" value={q} placeholder="搜索邮箱 / 昵称 / 邀请码…" aria-label="搜索用户" autocomplete="off" enterkeyhint="search" />
+          <button class="btn btn-sm ghost" type="submit">搜索</button>
+        </form>
         <div class="table-wrap">
           <table class="table">
-            <thead><tr><th>ID</th><th>邮箱</th><th>昵称</th><th>角色</th><th>积分</th><th>注册时间</th><th>调整积分</th></tr></thead>
+            <thead><tr><th>ID</th><th>邮箱</th><th>昵称</th><th>角色</th><th>积分</th><th>2FA</th><th>注册时间</th><th>调整积分</th><th>操作</th></tr></thead>
             <tbody>
               {users.map((u) => (
                 <tr>
@@ -1165,12 +1622,18 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                   <td>{u.nickname}</td>
                   <td>{u.role === 'admin' ? '管理员' : '用户'}</td>
                   <td><strong>{u.points}</strong></td>
+                  <td>{u.totp_enabled ? <span class="badge ok">已开启</span> : <span class="muted small">未开启</span>}</td>
                   <td>{fmtDate(u.created_at)}</td>
                   <td>
                     <form method="post" action={`/admin/users/${u.id}/points`} class="inline-form adjust-form">
                       <input type="number" name="delta" placeholder="+/-积分" aria-label={`为用户 ${u.email} 调整积分`} required inputmode="numeric" autocomplete="off" />
                       <input type="text" name="note" placeholder="原因" aria-label="调整原因" maxlength={60} autocomplete="off" />
                       <button class="btn btn-sm" type="submit">调整</button>
+                    </form>
+                  </td>
+                  <td>
+                    <form method="post" action={`/admin/users/${u.id}/reset-link`} class="inline-form">
+                      <button class="btn btn-sm ghost" type="submit">生成重置链接</button>
                     </form>
                   </td>
                 </tr>
@@ -1200,16 +1663,38 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'admin_adjust', ?, ?, ?)")
       .bind(id, delta, fresh?.points ?? 0, `admin:${admin.id}`, note, nowIso())
       .run()
+    await audit(db, admin, 'points_adjust', `user:${id}`, `${delta > 0 ? '+' : ''}${delta}（${note}）`, ipOf(c))
     return c.redirect(withMsg('/admin/users', 'ok', `已为用户 #${id} ${delta > 0 ? '增加' : '扣除'} ${Math.abs(delta)} 积分`))
   })
 
+  app.post('/admin/users/:id/reset-link', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const target = await db.prepare('SELECT id, email FROM users WHERE id = ?').bind(id).first<User>()
+    if (!target) return c.notFound()
+    const raw = await createAuthToken(db, target.id, 'reset_link', 60 * 60 * 1000)
+    const origin = new URL(c.req.url).origin
+    const link = `${origin}/reset?token=${encodeURIComponent(raw)}`
+    await audit(db, c.get('user') as User, 'admin_reset_link', `user:${target.id}`, target.email, ipOf(c))
+    return c.redirect(withMsg('/admin/users', 'ok', `已为 ${target.email} 生成重置链接（60 分钟内有效，只能使用一次）：${link}`))
+  })
+
   // ---------- API keys (MCP) ----------
+  const loadKeyLogs = async (db: D1Database) =>
+    (
+      await db
+        .prepare('SELECT l.*, k.name AS key_name FROM api_key_logs l LEFT JOIN api_keys k ON k.id = l.key_id ORDER BY l.id DESC LIMIT 30')
+        .all<{ id: number; key_id: number | null; key_name: string | null; tool: string; ok: number; duration_ms: number; created_at: string }>()
+    ).results ?? []
+
   app.get('/admin/keys', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: keys } = await db.prepare('SELECT * FROM api_keys ORDER BY id DESC LIMIT 100').all<ApiKey>()
-    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey="" counts={c.get('nav')} ok={ok} err={err} />)
+    const logs = await loadKeyLogs(db)
+    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey="" counts={c.get('nav')} ok={ok} err={err} nonce={c.get('nonce')} logs={logs} />)
   })
 
   app.post('/admin/keys', async (c) => {
@@ -1217,23 +1702,666 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const form = await c.req.parseBody()
     const name = str(form.name).trim().slice(0, 60) || 'MCP 密钥'
+    const scope = str(form.scope) === 'read' ? 'read' : 'write'
     const raw = `nxz_${randomString('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 40)}`
     const prefix = raw.slice(0, 12)
     const hash = await sha256Hex(raw)
     const user = c.get('user') as User
     await db
-      .prepare('INSERT INTO api_keys (name, prefix, key_hash, created_by, created_at) VALUES (?, ?, ?, ?, ?)')
-      .bind(name, prefix, hash, user.id, nowIso())
+      .prepare('INSERT INTO api_keys (name, prefix, key_hash, created_by, created_at, scope) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(name, prefix, hash, user.id, nowIso(), scope)
       .run()
+    await audit(db, user, 'mcp_key_create', name, `scope=${scope}`, ipOf(c))
     const settings = await getSettings(db)
     const { results: keys } = await db.prepare('SELECT * FROM api_keys ORDER BY id DESC LIMIT 100').all<ApiKey>()
-    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey={raw} counts={c.get('nav')} />)
+    const logs = await loadKeyLogs(db)
+    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey={raw} counts={c.get('nav')} nonce={c.get('nonce')} logs={logs} />)
   })
 
   app.post('/admin/keys/:id/revoke', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
-    await c.env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ?').bind(nowIso(), toInt(c.req.param('id'))).run()
+    const id = toInt(c.req.param('id'))
+    await c.env.DB.prepare('UPDATE api_keys SET revoked_at = ? WHERE id = ?').bind(nowIso(), id).run()
+    await audit(c.env.DB, c.get('user') as User, 'mcp_key_revoke', `key:${id}`, '', ipOf(c))
     return c.redirect(withMsg('/admin/keys', 'ok', '密钥已吊销'))
+  })
+
+  // ---------- Comments ----------
+  app.get('/admin/comments', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const rawStatus = str(c.req.query('status')).trim()
+    const statusFilter = ['pending', 'approved', 'spam'].includes(rawStatus) ? rawStatus : ''
+    const q = str(c.req.query('q')).trim()
+    const page = Math.max(1, toInt(c.req.query('page'), 1))
+    const where: string[] = ['1 = 1']
+    const binds: string[] = []
+    if (statusFilter) {
+      where.push('cm.status = ?')
+      binds.push(statusFilter)
+    }
+    if (q) {
+      where.push('(cm.content LIKE ? OR cm.author_name LIKE ? OR cm.author_email LIKE ? OR p.title LIKE ?)')
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
+    }
+    const whereSql = where.join(' AND ')
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM comments cm LEFT JOIN posts p ON p.id = cm.post_id WHERE ${whereSql}`).bind(...binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / 50))
+    const safePage = Math.min(page, totalPages)
+    const { results: rows } = await db
+      .prepare(
+        `SELECT cm.*, p.title AS post_title, p.slug AS post_slug, u.email AS user_email
+         FROM comments cm LEFT JOIN posts p ON p.id = cm.post_id LEFT JOIN users u ON u.id = cm.user_id
+         WHERE ${whereSql} ORDER BY CASE cm.status WHEN 'pending' THEN 0 ELSE 1 END, cm.id DESC LIMIT 50 OFFSET ?`,
+      )
+      .bind(...binds, (safePage - 1) * 50)
+      .all<{ id: number; post_id: number; user_id: number | null; author_name: string; author_email: string; content: string; status: string; ip_hash: string; created_at: string; post_title: string | null; post_slug: string | null; user_email: string | null }>()
+    const countRows = await db.prepare('SELECT status, COUNT(*) AS n FROM comments GROUP BY status').all<{ status: string; n: number }>()
+    const counts: Record<string, number> = { all: 0, pending: 0, approved: 0, spam: 0 }
+    for (const r of countRows.results ?? []) {
+      counts.all += Number(r.n)
+      counts[r.status] = Number(r.n)
+    }
+    const tabHref = (st: string) => {
+      const sp = new URLSearchParams()
+      if (st) sp.set('status', st)
+      if (q) sp.set('q', q)
+      const qs = sp.toString()
+      return `/admin/comments${qs ? `?${qs}` : ''}`
+    }
+    const pageHref = (n: number) => {
+      const sp = new URLSearchParams()
+      if (statusFilter) sp.set('status', statusFilter)
+      if (q) sp.set('q', q)
+      if (n > 1) sp.set('page', String(n))
+      const qs = sp.toString()
+      return `/admin/comments${qs ? `?${qs}` : ''}`
+    }
+    const here = pageHref(safePage)
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title="评论管理" settings={settings} user={c.get('user')} tab="comments" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head">
+          <h1>评论管理</h1>
+          <p>评论默认先审后发（可在「设置 → 互动与积分」改为自动展示）。通过后才会出现在文章下方，并触发页面缓存刷新。</p>
+        </div>
+        <div class="toolbar">
+          <div class="tabs">
+            <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
+            <a class={`tab ${statusFilter === 'pending' ? 'active' : ''}`} href={tabHref('pending')}>待审核 <span class="count">{counts.pending}</span></a>
+            <a class={`tab ${statusFilter === 'approved' ? 'active' : ''}`} href={tabHref('approved')}>已通过 <span class="count">{counts.approved}</span></a>
+            <a class={`tab ${statusFilter === 'spam' ? 'active' : ''}`} href={tabHref('spam')}>垃圾评论 <span class="count">{counts.spam}</span></a>
+          </div>
+          <form method="get" action="/admin/comments" class="search-form" role="search">
+            {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
+            <input type="search" name="q" value={q} placeholder="搜索内容 / 昵称 / 邮箱 / 文章…" aria-label="搜索评论" autocomplete="off" enterkeyhint="search" />
+            <button class="btn btn-sm ghost" type="submit">搜索</button>
+          </form>
+        </div>
+        {rows.length === 0 ? <p class="empty">{q || statusFilter ? '没有符合条件的评论。' : '还没有评论。'}</p> : (
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>评论内容</th><th>评论人</th><th>文章</th><th>状态</th><th>时间</th><th>操作</th></tr></thead>
+              <tbody>
+                {rows.map((cm) => {
+                  const viewUrl = cm.post_slug ? `/blog/${encodeURIComponent(cm.post_slug)}#comments` : ''
+                  return (
+                    <tr>
+                      <td class="comment-cell">
+                        <div class="comment-text">{cm.content}</div>
+                        {cm.ip_hash ? <div class="muted small">IP 指纹 {cm.ip_hash}</div> : null}
+                      </td>
+                      <td>
+                        {cm.author_name}
+                        <div class="muted small">{cm.author_email || cm.user_email || '—'}</div>
+                      </td>
+                      <td>{cm.post_slug ? <a href={viewUrl} target="_blank" rel="noopener">{cm.post_title || `#${cm.post_id}`}</a> : <span class="muted">#{cm.post_id}（已删除）</span>}</td>
+                      <td>
+                        <span class={`badge ${cm.status === 'approved' ? 'ok' : cm.status === 'spam' ? 'bad' : 'warn'}`}>
+                          {cm.status === 'approved' ? '已通过' : cm.status === 'spam' ? '垃圾' : '待审核'}
+                        </span>
+                      </td>
+                      <td>{fmtDateTime(cm.created_at)}</td>
+                      <td class="actions">
+                        {cm.status !== 'approved' ? (
+                          <form method="post" action={`/admin/comments/${cm.id}/approve`} class="inline-form">
+                            <input type="hidden" name="back" value={here} />
+                            <button class="btn btn-sm" type="submit">通过</button>
+                          </form>
+                        ) : null}
+                        {cm.status !== 'spam' ? (
+                          <form method="post" action={`/admin/comments/${cm.id}/spam`} class="inline-form">
+                            <input type="hidden" name="back" value={here} />
+                            <button class="btn btn-sm ghost" type="submit">标为垃圾</button>
+                          </form>
+                        ) : null}
+                        <form method="post" action={`/admin/comments/${cm.id}/delete`} class="inline-form" data-confirm="确定删除这条评论？删除后不可恢复。">
+                          <input type="hidden" name="back" value={here} />
+                          <button class="btn btn-sm danger" type="submit">删除</button>
+                        </form>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {totalPages > 1 ? (
+          <nav class="pager" aria-label="分页导航">
+            {safePage > 1 ? <a class="btn ghost btn-sm" href={pageHref(safePage - 1)} rel="prev">← 上一页</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">← 上一页</span>}
+            <span class="pager-info muted small">第 {safePage} / {totalPages} 页</span>
+            {safePage < totalPages ? <a class="btn ghost btn-sm" href={pageHref(safePage + 1)} rel="next">下一页 →</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">下一页 →</span>}
+          </nav>
+        ) : null}
+      </AdminLayout>,
+    )
+  })
+
+  const commentAction = async (c: any, action: 'approve' | 'spam' | 'delete') => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB as D1Database
+    const form = await c.req.parseBody()
+    const back = safeBack(str(form.back), '/admin/comments')
+    const id = toInt(c.req.param('id'))
+    const cm = await db.prepare('SELECT id, post_id, status FROM comments WHERE id = ?').bind(id).first<{ id: number; post_id: number; status: string }>()
+    if (!cm) return c.notFound()
+    if (action === 'delete') await db.prepare('DELETE FROM comments WHERE id = ?').bind(id).run()
+    else await db.prepare('UPDATE comments SET status = ? WHERE id = ?').bind(action === 'spam' ? 'spam' : 'approved', id).run()
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, `comment_${action}`, `comment:${id}`, `post:${cm.post_id}`, ipOf(c))
+    const msg = action === 'delete' ? '评论已删除' : action === 'spam' ? '已标记为垃圾评论' : '评论已通过审核并展示'
+    return c.redirect(withMsg(back, 'ok', msg))
+  }
+  app.post('/admin/comments/:id/approve', (c) => commentAction(c, 'approve'))
+  app.post('/admin/comments/:id/spam', (c) => commentAction(c, 'spam'))
+  app.post('/admin/comments/:id/delete', (c) => commentAction(c, 'delete'))
+
+  app.post('/admin/comments/bulk', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const back = safeBack(str(form.back), '/admin/comments')
+    const idsRaw = (Array.isArray(form.ids) ? form.ids : [form.ids]).flatMap((x) => str(x).split(','))
+    const ids = Array.from(new Set(idsRaw.map((x) => toInt(x)).filter((n) => n > 0))).slice(0, 200)
+    const action = str(form.action)
+    if (!ids.length) return c.redirect(withMsg(back, 'err', '请先勾选要处理的评论'))
+    if (!['approve', 'spam', 'delete'].includes(action)) return c.redirect(withMsg(back, 'err', '未知的批量操作'))
+    const stmts = ids.map((id) =>
+      action === 'delete'
+        ? db.prepare('DELETE FROM comments WHERE id = ?').bind(id)
+        : db.prepare('UPDATE comments SET status = ? WHERE id = ?').bind(action === 'spam' ? 'spam' : 'approved', id),
+    )
+    await db.batch(stmts)
+    await bumpCacheVersion(db)
+    await audit(db, c.get('user') as User, `comment_bulk_${action}`, `comments:${ids.length}`, ids.join(','), ipOf(c))
+    return c.redirect(withMsg(back, 'ok', `已批量处理 ${ids.length} 条评论`))
+  })
+
+  // ---------- Coupons ----------
+  const COUPON_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+  app.get('/admin/coupons', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const { results: coupons } = await db
+      .prepare(
+        `SELECT cp.*, p.title AS product_title,
+           (SELECT COUNT(*) FROM coupon_redemptions r WHERE r.coupon_id = cp.id) AS redeemed
+         FROM coupons cp LEFT JOIN products p ON p.id = cp.product_id ORDER BY cp.id DESC LIMIT 200`,
+      )
+      .all<{ id: number; code: string; name: string; discount_points: number; product_id: number | null; product_title: string | null; min_points: number; max_uses: number; used_count: number; redeemed: number; expires_at: string | null; status: string; created_at: string }>()
+    const { results: products } = await db.prepare('SELECT id, title FROM products ORDER BY id DESC LIMIT 200').all<{ id: number; title: string }>()
+    const now = nowIso()
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title="优惠券" settings={settings} user={c.get('user')} tab="coupons" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head">
+          <h1>优惠券</h1>
+          <p>满减券：用户在商品详情页填写券码即可抵扣积分。每人每券限用一次，可限定适用商品、最低订单积分、总使用次数与到期时间。</p>
+        </div>
+        <section class="section card">
+          <h2>新建优惠券</h2>
+          <form method="post" action="/admin/coupons/save" class="form grid-form">
+            <label>券码（留空自动生成）<input type="text" name="code" maxlength={24} placeholder="自动生成，如 SAVE10" autocomplete="off" autocapitalize="characters" spellcheck={false} /></label>
+            <label>名称<input type="text" name="name" maxlength={60} placeholder="例如：双十二立减 10 积分" autocomplete="off" /></label>
+            <label>抵扣积分<input type="number" name="discount_points" required min="1" value="10" inputmode="numeric" autocomplete="off" /></label>
+            <label>适用商品
+              <select name="product_id">
+                <option value="0" selected>全部商品</option>
+                {products.map((p) => (
+                  <option value={p.id}>{p.title}</option>
+                ))}
+              </select>
+            </label>
+            <label>最低订单积分（0 = 不限）<input type="number" name="min_points" min="0" value="0" inputmode="numeric" autocomplete="off" /></label>
+            <label>发放总量（0 = 不限）<input type="number" name="max_uses" min="0" value="0" inputmode="numeric" autocomplete="off" /></label>
+            <label>有效期至（可选）<input type="date" name="expires_at" autocomplete="off" /></label>
+            <label>状态
+              <select name="status">
+                <option value="active" selected>启用</option>
+                <option value="disabled">停用</option>
+              </select>
+            </label>
+            <button class="btn" type="submit">创建优惠券</button>
+          </form>
+        </section>
+        <section class="section">
+          <div class="section-head">
+            <h2>优惠券列表</h2>
+            <a class="btn btn-sm ghost" href="/admin/coupons/export.csv">导出 CSV</a>
+          </div>
+          {coupons.length === 0 ? <p class="empty">还没有优惠券。创建一个，把券码发给用户或直接展示在活动文案里。</p> : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead><tr><th>券码</th><th>名称</th><th>抵扣</th><th>适用</th><th>门槛</th><th>已用 / 总量</th><th>有效期至</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                  {coupons.map((cp) => {
+                    const expired = !!cp.expires_at && cp.expires_at <= now
+                    const fullyUsed = cp.max_uses > 0 && cp.used_count >= cp.max_uses
+                    return (
+                      <tr>
+                        <td><code>{cp.code}</code></td>
+                        <td>{cp.name || '—'}</td>
+                        <td>-{cp.discount_points}</td>
+                        <td>{cp.product_id ? cp.product_title || `#${cp.product_id}` : '全部商品'}</td>
+                        <td>{cp.min_points > 0 ? `满 ${cp.min_points}` : '不限'}</td>
+                        <td>{cp.used_count} / {cp.max_uses > 0 ? cp.max_uses : '不限'}（领取 {cp.redeemed} 人）</td>
+                        <td>{cp.expires_at ? fmtDateTime(cp.expires_at) : '长期'}{expired ? <span class="badge bad">已过期</span> : fullyUsed ? <span class="badge bad">已领完</span> : null}</td>
+                        <td><span class={`badge ${cp.status === 'active' ? 'ok' : 'bad'}`}>{cp.status === 'active' ? '启用' : '停用'}</span></td>
+                        <td class="actions">
+                          <form method="post" action={`/admin/coupons/${cp.id}/toggle`} class="inline-form">
+                            <input type="hidden" name="status" value={cp.status === 'active' ? 'disabled' : 'active'} />
+                            <button class="btn btn-sm ghost" type="submit">{cp.status === 'active' ? '停用' : '启用'}</button>
+                          </form>
+                          <form method="post" action={`/admin/coupons/${cp.id}/delete`} class="inline-form" data-confirm="确定删除这张优惠券？已使用记录会保留。">
+                            <button class="btn btn-sm danger" type="submit">删除</button>
+                          </form>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </AdminLayout>,
+    )
+  })
+
+  app.post('/admin/coupons/save', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const discount = Math.max(1, Math.min(100000, toInt(form.discount_points, 1)))
+    let code = str(form.code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24)
+    if (!code) {
+      for (let i = 0; i < 8; i++) {
+        code = randomString(COUPON_ALPHABET, 8)
+        const dup = await db.prepare('SELECT id FROM coupons WHERE code = ?').bind(code).first()
+        if (!dup) break
+      }
+    }
+    const dup = await db.prepare('SELECT id FROM coupons WHERE code = ?').bind(code).first()
+    if (dup) return c.redirect(withMsg('/admin/coupons', 'err', `券码 ${code} 已存在，请换一个`))
+    const productId = toInt(form.product_id, 0)
+    const prod = productId > 0 ? await db.prepare('SELECT id FROM products WHERE id = ?').bind(productId).first<{ id: number }>() : null
+    const name = str(form.name).trim().slice(0, 60)
+    const minPoints = Math.max(0, toInt(form.min_points, 0))
+    const maxUses = Math.max(0, toInt(form.max_uses, 0))
+    const expiresAt = endOfDay(str(form.expires_at))
+    const status = str(form.status) === 'disabled' ? 'disabled' : 'active'
+    await db
+      .prepare('INSERT INTO coupons (code, name, discount_points, product_id, min_points, max_uses, used_count, expires_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)')
+      .bind(code, name || `立减 ${discount} 积分`, discount, prod ? prod.id : null, minPoints, maxUses, expiresAt, status, nowIso())
+      .run()
+    await audit(db, c.get('user') as User, 'coupon_create', code, `${name || ''} -${discount}`, ipOf(c))
+    return c.redirect(withMsg('/admin/coupons', 'ok', `优惠券 ${code} 已创建`))
+  })
+
+  app.post('/admin/coupons/:id/toggle', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const form = await c.req.parseBody()
+    const status = str(form.status) === 'disabled' ? 'disabled' : 'active'
+    await db.prepare('UPDATE coupons SET status = ? WHERE id = ?').bind(status, id).run()
+    await audit(db, c.get('user') as User, 'coupon_toggle', `coupon:${id}`, status, ipOf(c))
+    return c.redirect(withMsg('/admin/coupons', 'ok', status === 'active' ? '优惠券已启用' : '优惠券已停用'))
+  })
+
+  app.post('/admin/coupons/:id/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const cp = await db.prepare('SELECT id, code FROM coupons WHERE id = ?').bind(id).first<{ id: number; code: string }>()
+    if (cp) {
+      await db.prepare('DELETE FROM coupon_redemptions WHERE coupon_id = ?').bind(id).run()
+      await db.prepare('DELETE FROM coupons WHERE id = ?').bind(id).run()
+      await audit(db, c.get('user') as User, 'coupon_delete', cp.code, '', ipOf(c))
+    }
+    return c.redirect(withMsg('/admin/coupons', 'ok', '优惠券已删除'))
+  })
+
+  app.get('/admin/coupons/export.csv', async (c) => {
+    const { results } = await c.env.DB.prepare(
+      `SELECT cp.*, p.title AS product_title FROM coupons cp LEFT JOIN products p ON p.id = cp.product_id ORDER BY cp.id DESC`,
+    ).all<{ code: string; name: string; discount_points: number; product_title: string | null; min_points: number; max_uses: number; used_count: number; expires_at: string | null; status: string; created_at: string }>()
+    const rows = ['券码,名称,抵扣积分,适用商品,门槛积分,已用,总量,有效期至,状态,创建时间']
+    for (const cp of results ?? []) {
+      rows.push(
+        [cp.code, cp.name, cp.discount_points, cp.product_title || '全部商品', cp.min_points, cp.used_count, cp.max_uses > 0 ? cp.max_uses : '不限', cp.expires_at || '', cp.status, cp.created_at]
+          .map(csvCell)
+          .join(','),
+      )
+    }
+    return new Response('\uFEFF' + rows.join('\r\n') + '\r\n', {
+      headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="coupons-${bjDay()}.csv"`, 'Cache-Control': 'no-store' },
+    })
+  })
+
+  // ---------- Audit log ----------
+  app.get('/admin/audit', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const q = str(c.req.query('q')).trim()
+    const action = str(c.req.query('action')).trim()
+    const page = Math.max(1, toInt(c.req.query('page'), 1))
+    const where: string[] = ['1 = 1']
+    const binds: string[] = []
+    if (action) {
+      where.push('action LIKE ?')
+      binds.push(`${action}%`)
+    }
+    if (q) {
+      where.push('(actor_email LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ? OR ip LIKE ?)')
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
+    }
+    const whereSql = where.join(' AND ')
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM audit_logs WHERE ${whereSql}`).bind(...binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / 50))
+    const safePage = Math.min(page, totalPages)
+    const { results: rows } = await db
+      .prepare(`SELECT * FROM audit_logs WHERE ${whereSql} ORDER BY id DESC LIMIT 50 OFFSET ?`)
+      .bind(...binds, (safePage - 1) * 50)
+      .all<{ id: number; actor_id: number | null; actor_email: string; action: string; target: string; detail: string; ip: string; created_at: string }>()
+    const { results: actions } = await db.prepare('SELECT DISTINCT action FROM audit_logs ORDER BY action').all<{ action: string }>()
+    const pageHref = (n: number) => {
+      const sp = new URLSearchParams()
+      if (action) sp.set('action', action)
+      if (q) sp.set('q', q)
+      if (n > 1) sp.set('page', String(n))
+      const qs = sp.toString()
+      return `/admin/audit${qs ? `?${qs}` : ''}`
+    }
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title="审计日志" settings={settings} user={c.get('user')} tab="audit" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head">
+          <h1>审计日志</h1>
+          <p>记录后台的登录、文章 / 商品变更、订单退款、设置修改、密钥管理等敏感操作，共 {total} 条。</p>
+        </div>
+        <form method="get" action="/admin/audit" class="search-form" role="search">
+          <select name="action" aria-label="按操作类型筛选">
+            <option value="" selected={!action}>全部操作</option>
+            {(actions ?? []).map((a) => (
+              <option value={a.action} selected={action === a.action}>{a.action}</option>
+            ))}
+          </select>
+          <input type="search" name="q" value={q} placeholder="操作人 / 动作 / 对象 / 详情 / IP…" aria-label="搜索审计日志" autocomplete="off" enterkeyhint="search" />
+          <button class="btn btn-sm ghost" type="submit">筛选</button>
+        </form>
+        {rows.length === 0 ? <p class="empty">{q || action ? '没有符合条件的日志。' : '还没有审计日志。'}</p> : (
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr>
+                    <td>{fmtDateTime(r.created_at)}</td>
+                    <td>{r.actor_email}{r.actor_id ? <span class="muted small"> #{r.actor_id}</span> : null}</td>
+                    <td><code>{r.action}</code></td>
+                    <td>{r.target}</td>
+                    <td class="muted small">{r.detail}</td>
+                    <td class="muted small">{r.ip}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {totalPages > 1 ? (
+          <nav class="pager" aria-label="分页导航">
+            {safePage > 1 ? <a class="btn ghost btn-sm" href={pageHref(safePage - 1)} rel="prev">← 上一页</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">← 上一页</span>}
+            <span class="pager-info muted small">第 {safePage} / {totalPages} 页</span>
+            {safePage < totalPages ? <a class="btn ghost btn-sm" href={pageHref(safePage + 1)} rel="next">下一页 →</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">下一页 →</span>}
+          </nav>
+        ) : null}
+      </AdminLayout>,
+    )
+  })
+
+  // ---------- System: backup / maintenance / exports ----------
+  app.get('/admin/system', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const bucket = c.env.IMAGES
+    let dbBackups: Array<{ key: string; size: number; uploaded: string }> = []
+    let contentBackups: Array<{ key: string; size: number; uploaded: string }> = []
+    if (bucket) {
+      try {
+        dbBackups = await listBackups(bucket, 'backup/db/')
+        contentBackups = await listBackups(bucket, 'backup/content/')
+      } catch {
+        // ignore
+      }
+    }
+    const scan = c.req.query('orphans') === '1' && bucket
+    let orphanInfo: { orphans: Array<{ key: string; size: number; uploaded: string }>; total: number } | null = null
+    if (scan && bucket) {
+      try {
+        orphanInfo = await findOrphanImages(db, bucket, 24 * 3600 * 1000)
+      } catch {
+        orphanInfo = null
+      }
+    }
+    const info = await db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM posts) AS posts, (SELECT COUNT(*) FROM products) AS products,
+                (SELECT COUNT(*) FROM orders) AS orders, (SELECT COUNT(*) FROM users) AS users,
+                (SELECT COUNT(*) FROM comments) AS comments, (SELECT COUNT(*) FROM audit_logs) AS audit_logs,
+                (SELECT COUNT(*) FROM post_revisions) AS revisions, (SELECT COUNT(*) FROM stock_alerts WHERE notified_at IS NULL) AS alerts`,
+      )
+      .first<Record<string, number>>()
+    const fmtBytes = (n: number) => {
+      if (!Number.isFinite(n) || n <= 0) return '0 B'
+      if (n < 1024) return `${n} B`
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+      return `${(n / 1024 / 1024).toFixed(2)} MB`
+    }
+    const lastDb = dbBackups[0]
+    const lastContent = contentBackups[0]
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title="数据与运维" settings={settings} user={c.get('user')} tab="system" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head">
+          <h1>数据与运维</h1>
+          <p>每日备份、定时维护、孤儿图片清理与数据导出。定时任务（Cron：每小时）会自动处理定时发布、过期清理、每日 03:00 备份与临期兑换码提醒。</p>
+        </div>
+        <section class="adm-stats" aria-label="数据概况">
+          <div class="adm-stat"><div class="s-top">文章 / 版本</div><b>{Number(info?.posts || 0)}</b><small>历史版本 {Number(info?.revisions || 0)} 个</small></div>
+          <div class="adm-stat"><div class="s-top">商品 / 订单</div><b>{Number(info?.products || 0)}</b><small>订单 {Number(info?.orders || 0)} 笔</small></div>
+          <div class="adm-stat"><div class="s-top">用户 / 评论</div><b>{Number(info?.users || 0)}</b><small>评论 {Number(info?.comments || 0)} 条</small></div>
+          <div class="adm-stat"><div class="s-top">审计日志</div><b>{Number(info?.audit_logs || 0)}</b><small>待通知到货提醒 {Number(info?.alerts || 0)} 条</small></div>
+        </section>
+
+        <div class="adm-cols">
+          <section class="adm-card">
+            <div class="adm-card-head"><h2>备份到 R2</h2><span class="muted small">保留 {settings.backup_keep_days || '7'} 天</span></div>
+            <p class="muted small">最近数据库备份：{lastDb ? `${lastDb.key} · ${fmtBytes(lastDb.size)} · ${fmtDateTime(lastDb.uploaded)}` : '暂无（每天北京时间 03:00 自动备份，也可手动立即备份）'}</p>
+            <p class="muted small">最近内容导出：{lastContent ? `${lastContent.key} · ${fmtBytes(lastContent.size)} · ${fmtDateTime(lastContent.uploaded)}` : '暂无'}</p>
+            {!bucket ? <p class="empty">未绑定 R2 存储桶（IMAGES），无法备份与清理图片。</p> : (
+              <div class="inline-actions">
+                <form method="post" action="/admin/system/backup" class="inline-form">
+                  <button class="btn" type="submit">立即备份数据库</button>
+                </form>
+                <form method="post" action="/admin/system/maintenance" class="inline-form">
+                  <button class="btn ghost" type="submit">立即执行维护任务</button>
+                </form>
+                <a class="btn ghost" href="/admin/system?orphans=1#orphans">扫描孤儿图片</a>
+              </div>
+            )}
+            {dbBackups.length > 0 ? (
+              <div class="table-wrap">
+                <table class="table">
+                  <thead><tr><th>备份文件</th><th>大小</th><th>时间</th></tr></thead>
+                  <tbody>
+                    {dbBackups.slice(0, 10).map((b) => (
+                      <tr><td><code>{b.key}</code></td><td>{fmtBytes(b.size)}</td><td>{fmtDateTime(b.uploaded)}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </section>
+
+          <section class="adm-card" id="orphans">
+            <div class="adm-card-head"><h2>孤儿图片</h2></div>
+            <p class="muted small">孤儿图片 = 上传超过 24 小时、但没有任何文章 / 商品 / 设置引用的图片。每日 03:00 自动清理超过 30 天的孤儿图片。</p>
+            {orphanInfo ? (
+              orphanInfo.orphans.length === 0 ? <p class="empty">没有发现孤儿图片（共扫描 {orphanInfo.total} 张，均在使用中或上传不足 24 小时）。</p> : (
+                <>
+                  <p><strong>{orphanInfo.orphans.length}</strong> 张孤儿图片，合计 {fmtBytes(orphanInfo.orphans.reduce((n, o) => n + o.size, 0))}（共扫描 {orphanInfo.total} 张）。</p>
+                  <ul class="orphan-list">
+                    {orphanInfo.orphans.slice(0, 50).map((o) => (
+                      <li><code>{o.key}</code> <span class="muted small">{fmtBytes(o.size)} · {fmtDate(o.uploaded)}</span></li>
+                    ))}
+                  </ul>
+                  {orphanInfo.orphans.length > 50 ? <p class="muted small">仅显示前 50 张，清理时会处理全部。</p> : null}
+                  <form method="post" action="/admin/system/orphans/delete" class="inline-form" data-confirm="确定删除全部孤儿图片？删除后引用它们的旧内容会裂图。">
+                    <button class="btn danger" type="submit">清理全部孤儿图片</button>
+                  </form>
+                </>
+              )
+            ) : (
+              <p class="muted small"><a class="btn ghost btn-sm" href="/admin/system?orphans=1#orphans">开始扫描</a></p>
+            )}
+          </section>
+        </div>
+
+        <section class="section card">
+          <h2>数据导出</h2>
+          <p class="muted small">随时手动导出，便于本地留档或迁移。</p>
+          <div class="inline-actions">
+            <a class="btn ghost" href="/admin/export/content.json">导出内容 JSON（文章 + 分类 + 商品）</a>
+            <a class="btn ghost" href="/admin/export/orders.csv">导出全部订单 CSV</a>
+            <a class="btn ghost" href="/admin/export/points.csv">导出积分流水 CSV</a>
+            <a class="btn ghost" href="/admin/export/users.csv">导出用户 CSV</a>
+          </div>
+        </section>
+      </AdminLayout>,
+    )
+  })
+
+  app.post('/admin/system/backup', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const bucket = c.env.IMAGES
+    if (!bucket) return c.redirect(withMsg('/admin/system', 'err', '未绑定 R2 存储桶，无法备份'))
+    const settings = await getSettings(db)
+    const keep = Math.max(1, Math.min(90, toInt(settings.backup_keep_days, 7) || 7))
+    try {
+      const res = await runBackup(db, bucket, keep)
+      await audit(db, c.get('user') as User, 'backup_run', res.key, `${res.size} bytes`, ipOf(c))
+      return c.redirect(withMsg('/admin/system', 'ok', `备份完成：${res.key}（${Math.round(res.size / 1024)} KB）${res.pruned.length ? `，清理旧备份 ${res.pruned.length} 个` : ''}`))
+    } catch (e) {
+      return c.redirect(withMsg('/admin/system', 'err', `备份失败：${e instanceof Error ? e.message : String(e)}`))
+    }
+  })
+
+  app.post('/admin/system/maintenance', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    try {
+      const r = await runMaintenance(c.env, { notify: false, ctx: ctxOf(c) })
+      await audit(db, c.get('user') as User, 'maintenance_run', 'system', JSON.stringify(r), ipOf(c))
+      await bumpCacheVersion(db)
+      return c.redirect(
+        withMsg(
+          '/admin/system',
+          'ok',
+          `维护完成：定时发布 ${r.promoted} 篇，清理会话 ${r.sessions}、令牌 ${r.tokens}、旧访问记录 ${r.views}、限速记录 ${r.attempts}${r.orphans ? `、孤儿图 ${r.orphans}` : ''}${r.backup ? `；已备份 ${r.backup}` : ''}`,
+        ),
+      )
+    } catch (e) {
+      return c.redirect(withMsg('/admin/system', 'err', `维护失败：${e instanceof Error ? e.message : String(e)}`))
+    }
+  })
+
+  app.post('/admin/system/orphans/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const bucket = c.env.IMAGES
+    if (!bucket) return c.redirect(withMsg('/admin/system', 'err', '未绑定 R2 存储桶'))
+    try {
+      const { orphans } = await findOrphanImages(db, bucket, 24 * 3600 * 1000)
+      const keys = orphans.map((o) => o.key)
+      const n = await deleteKeys(bucket, keys)
+      await audit(db, c.get('user') as User, 'orphans_delete', `${n} 张`, keys.slice(0, 20).join(','), ipOf(c))
+      return c.redirect(withMsg('/admin/system', 'ok', `已清理 ${n} 张孤儿图片`))
+    } catch (e) {
+      return c.redirect(withMsg('/admin/system', 'err', `清理失败：${e instanceof Error ? e.message : String(e)}`))
+    }
+  })
+
+  app.get('/admin/export/content.json', async (c) => {
+    const db = c.env.DB
+    const { results: categories } = await db.prepare('SELECT * FROM categories ORDER BY id').all()
+    const { results: posts } = await db.prepare('SELECT * FROM posts ORDER BY id').all()
+    const { results: products } = await db.prepare('SELECT * FROM products ORDER BY id').all()
+    await audit(db, c.get('user') as User, 'export_content', 'json', '', ipOf(c))
+    return new Response(JSON.stringify({ version: 1, exported_at: nowIso(), categories, posts, products }, null, 2), {
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="content-${bjDay()}.json"`, 'Cache-Control': 'no-store' },
+    })
+  })
+
+  app.get('/admin/export/orders.csv', async (c) => {
+    const db = c.env.DB
+    const { results: orders } = await db.prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 20000').all<any>()
+    const rows = ['订单号,下单时间,用户邮箱,商品,实付积分,优惠券,券抵扣,状态,交付内容,退款时间,退款备注']
+    for (const o of orders ?? []) {
+      rows.push([o.order_no, o.created_at, o.email || '', o.product_title, o.points_cost, o.coupon_code || '', o.discount_points || 0, o.status, o.delivery_content, o.refunded_at || '', o.refund_note || ''].map(csvCell).join(','))
+    }
+    await audit(db, c.get('user') as User, 'export_orders', 'csv', `${(orders ?? []).length} rows`, ipOf(c))
+    return new Response('\uFEFF' + rows.join('\r\n') + '\r\n', {
+      headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="orders-all-${bjDay()}.csv"`, 'Cache-Control': 'no-store' },
+    })
+  })
+
+  app.get('/admin/export/points.csv', async (c) => {
+    const db = c.env.DB
+    const { results } = await db
+      .prepare('SELECT l.*, u.email FROM point_logs l LEFT JOIN users u ON u.id = l.user_id ORDER BY l.id DESC LIMIT 20000')
+      .all<{ id: number; user_id: number; email: string | null; delta: number; balance_after: number; type: string; ref: string; note: string; created_at: string }>()
+    const rows = ['时间,用户ID,用户邮箱,类型,变动,余额,说明,关联单号']
+    for (const r of results ?? []) rows.push([r.created_at, r.user_id, r.email || '', r.type, r.delta, r.balance_after, r.note, r.ref].map(csvCell).join(','))
+    await audit(db, c.get('user') as User, 'export_points', 'csv', `${(results ?? []).length} rows`, ipOf(c))
+    return new Response('\uFEFF' + rows.join('\r\n') + '\r\n', {
+      headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="points-all-${bjDay()}.csv"`, 'Cache-Control': 'no-store' },
+    })
+  })
+
+  app.get('/admin/export/users.csv', async (c) => {
+    const db = c.env.DB
+    const { results } = await db
+      .prepare('SELECT id, email, nickname, role, points, invite_code, invited_by, totp_enabled, created_at, last_login_at FROM users ORDER BY id')
+      .all<{ id: number; email: string; nickname: string; role: string; points: number; invite_code: string | null; invited_by: number | null; totp_enabled: number; created_at: string; last_login_at: string | null }>()
+    const rows = ['ID,邮箱,昵称,角色,积分,邀请码,邀请人ID,两步验证,注册时间,最近登录']
+    for (const u of results ?? []) rows.push([u.id, u.email, u.nickname, u.role, u.points, u.invite_code || '', u.invited_by ?? '', u.totp_enabled ? '已开启' : '未开启', u.created_at, u.last_login_at || ''].map(csvCell).join(','))
+    await audit(db, c.get('user') as User, 'export_users', 'csv', `${(results ?? []).length} rows`, ipOf(c))
+    return new Response('\uFEFF' + rows.join('\r\n') + '\r\n', {
+      headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="users-${bjDay()}.csv"`, 'Cache-Control': 'no-store' },
+    })
   })
 
   // ---------- Settings ----------
@@ -1243,7 +2371,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const modeLabel: Record<string, string> = { light: '浅色', dark: '深色', auto: '跟随系统' }
     return c.html(
-      <AdminLayout title="站点设置" settings={settings} user={c.get('user')} tab="settings" ok={ok} err={err} counts={c.get('nav')}>
+      <AdminLayout nonce={c.get('nonce')} title="站点设置" settings={settings} user={c.get('user')} tab="settings" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>站点设置</h1>
@@ -1276,11 +2404,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                     {f.hint ? <span class="hint">{f.hint}</span> : null}
                     {f.key === 'accent_preset' ? (
                       <span class="preset-row" aria-hidden="true">
-                        <span class="preset-chip"><i class="preset-dot" style="background:#ea580c" />活力橙</span>
-                        <span class="preset-chip"><i class="preset-dot" style="background:#2563eb" />科技蓝</span>
-                        <span class="preset-chip"><i class="preset-dot" style="background:#059669" />清新绿</span>
-                        <span class="preset-chip"><i class="preset-dot" style="background:#7c3aed" />梦幻紫</span>
-                        <span class="preset-chip"><i class="preset-dot" style="background:#e11d48" />玫瑰红</span>
+                        <span class="preset-chip"><i class="preset-dot p-orange" />活力橙</span>
+                        <span class="preset-chip"><i class="preset-dot p-blue" />科技蓝</span>
+                        <span class="preset-chip"><i class="preset-dot p-emerald" />清新绿</span>
+                        <span class="preset-chip"><i class="preset-dot p-violet" />梦幻紫</span>
+                        <span class="preset-chip"><i class="preset-dot p-rose" />玫瑰红</span>
                       </span>
                     ) : null}
                   </label>
@@ -1290,7 +2418,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           ))}
           <div>
             <button class="btn" type="submit">保存全部设置</button>
-            <span class="muted small" style="margin-left:0.6rem">保存后立即在整站生效（主题、强调色、布局宽度无需重新部署）。</span>
+            <span class="muted small hint-inline">保存后立即在整站生效（主题、强调色、布局宽度无需重新部署）。</span>
           </div>
         </form>
       </AdminLayout>,
@@ -1314,6 +2442,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       values[key] = v
     }
     await saveSettings(c.env.DB, values)
+    await bumpCacheVersion(c.env.DB)
+    await audit(c.env.DB, c.get('user') as User, 'settings_save', 'settings', Object.keys(values).join(','), ipOf(c))
     return c.redirect(withMsg('/admin/settings', 'ok', '设置已保存，已即时生效'))
   })
 }
@@ -1384,6 +2514,29 @@ const SETTING_GROUPS: SettingGroup[] = [
       { key: 'seo_keywords', label: 'SEO 关键词 / 描述', type: 'textarea', rows: 2 },
     ],
   },
+  {
+    title: '互动与积分',
+    desc: '评论开关、每日签到、邀请奖励与库存提醒。数字项填 0 表示不奖励 / 不提醒。',
+    fields: [
+      { key: 'comments_enabled', label: '文章评论', type: 'select', options: [['1', '开启'], ['0', '关闭']] },
+      { key: 'comments_auto_approve', label: '评论自动审核', type: 'select', options: [['0', '先审后发（推荐）'], ['1', '直接展示']], hint: '关闭自动审核时，评论需在「评论」中人工通过' },
+      { key: 'checkin_points', label: '每日签到积分' },
+      { key: 'invite_reward', label: '邀请人奖励积分' },
+      { key: 'invitee_reward', label: '被邀请人奖励积分' },
+      { key: 'low_stock_threshold', label: '低库存提醒阈值', hint: '可售库存小于等于该值时邮件 / Webhook 提醒管理员' },
+      { key: 'backup_keep_days', label: '数据库备份保留天数', hint: '1–90 天，每天北京时间 03:00 自动备份到 R2' },
+    ],
+  },
+  {
+    title: '合规页文案',
+    desc: '「关于 / 发货说明 / 隐私政策 / 服务条款」四个页面的 Markdown 正文。',
+    fields: [
+      { key: 'about_text', label: '关于我们（/about）', type: 'textarea', rows: 6, wide: true },
+      { key: 'shipping_text', label: '发货说明（/shipping）', type: 'textarea', rows: 6, wide: true },
+      { key: 'privacy_text', label: '隐私政策（/privacy）', type: 'textarea', rows: 6, wide: true },
+      { key: 'terms_text', label: '服务条款（/terms）', type: 'textarea', rows: 6, wide: true },
+    ],
+  },
 ]
 
 // ---------- Admin form pages ----------
@@ -1393,12 +2546,13 @@ interface FormPageBase {
   counts?: NavCounts
   ok?: string
   err?: string
+  nonce?: string
 }
 
-function CategoryFormPage({ settings, user, category, counts, ok, err }: FormPageBase & { category: Category | null }) {
+function CategoryFormPage({ settings, user, category, counts, ok, err, nonce }: FormPageBase & { category: Category | null }) {
   const isEdit = !!category
   return (
-    <AdminLayout title={isEdit ? '编辑分类' : '新建分类'} settings={settings} user={user} tab="categories" counts={counts} ok={ok} err={err}>
+    <AdminLayout nonce={nonce} title={isEdit ? '编辑分类' : '新建分类'} settings={settings} user={user} tab="categories" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/categories">← 返回分类管理</a>
       <div class="page-head"><h1>{isEdit ? '编辑分类' : '新建分类'}</h1></div>
       <form method="post" action="/admin/categories/save" class="form card">
@@ -1415,12 +2569,33 @@ function CategoryFormPage({ settings, user, category, counts, ok, err }: FormPag
   )
 }
 
-function PostFormPage({ settings, user, post, categories, counts, ok, err }: FormPageBase & { post: Post | null; categories: Category[] }) {
+function PostFormPage({ settings, user, post, categories, counts, ok, err, nonce, revCount }: FormPageBase & { post: Post | null; categories: Category[]; revCount?: number }) {
   const isEdit = !!post
+  const previewBase = settings.site_url ? settings.site_url.replace(/\/+$/, '') : ''
+  const previewUrl = post?.preview_token ? `${previewBase}/blog/${encodeURIComponent(post.slug)}?preview=${encodeURIComponent(post.preview_token)}` : ''
   return (
-    <AdminLayout title={isEdit ? '编辑文章' : '写文章'} settings={settings} user={user} tab="posts" counts={counts} ok={ok} err={err}>
+    <AdminLayout nonce={nonce} title={isEdit ? '编辑文章' : '写文章'} settings={settings} user={user} tab="posts" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/posts">← 返回文章管理</a>
-      <div class="page-head"><h1>{isEdit ? '编辑文章' : '写文章'}</h1></div>
+      <div class="page-head row-between">
+        <h1>{isEdit ? '编辑文章' : '写文章'}</h1>
+        {isEdit ? (
+          <div class="inline-actions">
+            <a class="btn ghost btn-sm" href={`/admin/posts/${post!.id}/revisions`}>版本历史{revCount ? `（${revCount}）` : ''}</a>
+            {previewUrl ? <a class="btn ghost btn-sm" href={previewUrl} target="_blank" rel="noopener">预览草稿 ↗</a> : null}
+          </div>
+        ) : null}
+      </div>
+      {isEdit && previewUrl ? (
+        <section class="card preview-link">
+          <strong>草稿预览链接</strong>
+          <p class="muted small">未发布或定时发布的文章只有拿到这个带 token 的链接才能看到，不会被搜索引擎收录，也不计入阅读量。</p>
+          <div class="copy-row">
+            <label class="sr-only" for="post-preview-url">草稿预览链接</label>
+            <input id="post-preview-url" type="text" value={previewUrl} readonly />
+            <button type="button" class="btn ghost copy-btn" data-copy={previewUrl}>复制预览链接</button>
+          </div>
+        </section>
+      ) : null}
       <form method="post" action="/admin/posts/save" class="form card">
         {isEdit ? <input type="hidden" name="id" value={post!.id} /> : null}
         <label>标题<input type="text" name="title" required value={post?.title || ''} maxlength={120} placeholder="文章标题" autocomplete="off" /></label>
@@ -1455,12 +2630,20 @@ function PostFormPage({ settings, user, post, categories, counts, ok, err }: For
           <textarea id="post-content" name="content" rows={18} required placeholder="# 标题&#10;&#10;正文内容…" autocomplete="off" autocapitalize="off" spellcheck={false}>{post?.content || ''}</textarea>
           <span class="hint">点「插入图片」上传到 R2 并自动写入 Markdown 图片语法（光标位置）</span>
         </div>
-        <label>状态
-          <select name="status">
-            <option value="draft" selected={post?.status !== 'published'}>草稿</option>
-            <option value="published" selected={post?.status === 'published'}>发布</option>
-          </select>
-        </label>
+        <div class="grid-2">
+          <label>状态
+            <select name="status">
+              <option value="draft" selected={!post || post.status === 'draft'}>草稿</option>
+              <option value="published" selected={post?.status === 'published'}>发布</option>
+              <option value="scheduled" selected={post?.status === 'scheduled'}>定时发布</option>
+            </select>
+            <span class="hint">选「定时发布」时需填写下面的发布时间，到点后由定时任务自动转为已发布</span>
+          </label>
+          <label>定时发布时间（可选）
+            <input type="datetime-local" name="publish_at" value={fmtDatetimeLocal(post?.publish_at)} autocomplete="off" />
+            <span class="hint">按北京时间（UTC+8）填写；仅当状态为「定时发布」时生效</span>
+          </label>
+        </div>
         <label class="check-label"><input type="checkbox" name="pinned" value="1" checked={!!post?.pinned} /> 置顶这篇文章（排在首页和博客列表最前）</label>
         <button class="btn" type="submit">{isEdit ? '保存修改' : '保存文章'}</button>
       </form>
@@ -1468,11 +2651,11 @@ function PostFormPage({ settings, user, post, categories, counts, ok, err }: For
   )
 }
 
-function ProductFormPage({ settings, user, product, counts, ok, err }: FormPageBase & { product: Product | null }) {
+function ProductFormPage({ settings, user, product, counts, ok, err, nonce }: FormPageBase & { product: Product | null }) {
   const isEdit = !!product
   const deliveryType = product?.delivery_type || 'card'
   return (
-    <AdminLayout title={isEdit ? '编辑商品' : '新建商品'} settings={settings} user={user} tab="products" counts={counts} ok={ok} err={err}>
+    <AdminLayout nonce={nonce} title={isEdit ? '编辑商品' : '新建商品'} settings={settings} user={user} tab="products" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/products">← 返回商品管理</a>
       <div class="page-head"><h1>{isEdit ? '编辑商品' : '新建商品'}</h1></div>
       <form method="post" action="/admin/products/save" class="form card">
@@ -1481,6 +2664,10 @@ function ProductFormPage({ settings, user, product, counts, ok, err }: FormPageB
         <div class="grid-2">
           <label>Slug（留空自动生成）<input type="text" name="slug" value={product?.slug || ''} autocomplete="off" spellcheck={false} autocapitalize="none" /></label>
           <label>所需积分<input type="number" name="price_points" required min="1" value={product?.price_points || 100} inputmode="numeric" /></label>
+        </div>
+        <div class="grid-2">
+          <label>商品分类（可选）<input type="text" name="category" value={product?.category || ''} maxlength={40} placeholder="例如：AI 工具 / 教程 / 会员" autocomplete="off" list="product-cats" /><datalist id="product-cats"><option value="AI 工具" /><option value="教程" /><option value="会员" /><option value="素材" /></datalist></label>
+          <label>每人限兑数量（0 = 不限）<input type="number" name="limit_per_user" min="0" value={product?.limit_per_user ?? 0} inputmode="numeric" autocomplete="off" /></label>
         </div>
         <label>一句话卖点<input type="text" name="summary" value={product?.summary || ''} maxlength={200} placeholder="一句话说明这个商品…" autocomplete="off" /></label>
         <div class="field">
@@ -1521,10 +2708,10 @@ function ProductFormPage({ settings, user, product, counts, ok, err }: FormPageB
   )
 }
 
-function KeysPage({ settings, user, keys, newKey, counts, ok, err }: FormPageBase & { keys: ApiKey[]; newKey: string }) {
+function KeysPage({ settings, user, keys, newKey, counts, ok, err, nonce, logs }: FormPageBase & { keys: ApiKey[]; newKey: string; logs?: Array<{ id: number; key_id: number | null; key_name: string | null; tool: string; ok: number; duration_ms: number; created_at: string }> }) {
   const origin = settings.site_url || ''
   return (
-    <AdminLayout title="MCP 密钥" settings={settings} user={user} tab="keys" counts={counts} ok={ok} err={err}>
+    <AdminLayout nonce={nonce} title="MCP 密钥" settings={settings} user={user} tab="keys" counts={counts} ok={ok} err={err}>
       <div class="page-head">
         <h1>MCP 密钥</h1>
         <p>用于让 AI（Claude / Cursor / 各类 MCP 客户端）调用本站 MCP 接口，自动发博客、上架商品、导入卡密。接口地址：<code>/mcp</code>（Authorization: Bearer 密钥）。</p>
@@ -1541,6 +2728,11 @@ function KeysPage({ settings, user, keys, newKey, counts, ok, err }: FormPageBas
         <form method="post" action="/admin/keys" class="inline-form key-form">
           <label class="sr-only" for="key-name">密钥用途备注</label>
           <input type="text" id="key-name" name="name" placeholder="用途备注，如 Cursor 自动发博客" maxlength={60} autocomplete="off" />
+          <label class="sr-only" for="key-scope">权限范围</label>
+          <select id="key-scope" name="scope">
+            <option value="write" selected>读写（可发文章 / 上商品 / 导入卡密）</option>
+            <option value="read">只读（仅查询，不能写入）</option>
+          </select>
           <button class="btn" type="submit">生成密钥</button>
         </form>
       </section>
@@ -1549,12 +2741,13 @@ function KeysPage({ settings, user, keys, newKey, counts, ok, err }: FormPageBas
         {keys.length === 0 ? <p class="empty">还没有密钥。</p> : (
           <div class="table-wrap">
             <table class="table">
-              <thead><tr><th>名称</th><th>前缀</th><th>状态</th><th>最近使用</th><th>创建时间</th><th>操作</th></tr></thead>
+              <thead><tr><th>名称</th><th>前缀</th><th>权限</th><th>状态</th><th>最近使用</th><th>创建时间</th><th>操作</th></tr></thead>
               <tbody>
                 {keys.map((k) => (
                   <tr>
                     <td>{k.name}</td>
                     <td><code>{k.prefix}…</code></td>
+                    <td><span class={`badge ${k.scope === 'read' ? '' : 'ok'}`}>{k.scope === 'read' ? '只读' : '读写'}</span></td>
                     <td><span class={`badge ${k.revoked_at ? 'bad' : 'ok'}`}>{k.revoked_at ? '已吊销' : '有效'}</span></td>
                     <td>{fmtDateTime(k.last_used_at)}</td>
                     <td>{fmtDateTime(k.created_at)}</td>
@@ -1563,6 +2756,27 @@ function KeysPage({ settings, user, keys, newKey, counts, ok, err }: FormPageBas
                         <button class="btn btn-sm danger" type="submit">吊销</button>
                       </form>
                     ) : null}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section class="section">
+        <h2>最近调用日志</h2>
+        {!logs || logs.length === 0 ? <p class="empty">还没有 MCP 调用记录。</p> : (
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>时间</th><th>密钥</th><th>工具</th><th>结果</th><th>耗时</th></tr></thead>
+              <tbody>
+                {logs.map((l) => (
+                  <tr>
+                    <td>{fmtDateTime(l.created_at)}</td>
+                    <td>{l.key_name || (l.key_id ? `#${l.key_id}` : 'MCP_API_KEY')}</td>
+                    <td><code>{l.tool}</code></td>
+                    <td><span class={`badge ${l.ok ? 'ok' : 'bad'}`}>{l.ok ? '成功' : '失败'}</span></td>
+                    <td>{l.duration_ms} ms</td>
                   </tr>
                 ))}
               </tbody>
@@ -1588,7 +2802,7 @@ function fmtSize(bytes: number): string {
 interface ImagesPageProps {
   settings: Record<string, string>
   user: User | null
-  items: Array<{ key: string; name: string; url: string; size: number; uploaded: string }>
+  items: Array<{ key: string; name: string; url: string; size: number; uploaded: string; alt?: string; width?: number; height?: number }>
   months: Array<{ key: string; count: number }>
   month: string
   cursor: string
@@ -1600,10 +2814,11 @@ interface ImagesPageProps {
   counts?: NavCounts
   ok?: string
   err?: string
+  nonce?: string
 }
 
 function ImagesPage(props: ImagesPageProps) {
-  const { settings, user, items, months, month, cursor, cursorNext, totalCount, totalSize, truncatedAll, bucketReady, counts, ok, err } = props
+  const { settings, user, items, months, month, cursor, cursorNext, totalCount, totalSize, truncatedAll, bucketReady, counts, ok, err, nonce } = props
   const base = (settings.site_url || '').replace(/\/+$/, '')
   const pageLink = (p: { month?: string; cursor?: string }) => {
     const sp = new URLSearchParams()
@@ -1615,7 +2830,7 @@ function ImagesPage(props: ImagesPageProps) {
   const back = pageLink({ month, cursor })
   const monthLabel = (m: string) => `${m.slice(0, 4)} 年 ${Number(m.slice(5, 7))} 月`
   return (
-    <AdminLayout title="图片管理" settings={settings} user={user} tab="images" ok={ok} err={err} counts={counts}>
+    <AdminLayout nonce={nonce} title="图片管理" settings={settings} user={user} tab="images" ok={ok} err={err} counts={counts}>
       <div class="page-head row-between">
         <div>
           <h1>图片管理</h1>
@@ -1664,7 +2879,17 @@ function ImagesPage(props: ImagesPageProps) {
                     </a>
                     <figcaption class="img-meta">
                       <span class="img-name" title={it.key}>{it.name}</span>
-                      <span class="img-sub muted small">{fmtSize(it.size)} · {fmtDate(it.uploaded)}</span>
+                      <span class="img-sub muted small">
+                        {it.width && it.height ? `${it.width}×${it.height} · ` : ''}
+                        {fmtSize(it.size)} · {fmtDate(it.uploaded)}
+                      </span>
+                      <form method="post" action="/admin/images/alt" class="inline-form img-alt-form">
+                        <input type="hidden" name="key" value={it.key} />
+                        <input type="hidden" name="back" value={back} />
+                        <label class="sr-only" for={`alt-${it.key}`}>图片说明（alt）</label>
+                        <input id={`alt-${it.key}`} type="text" name="alt" value={it.alt || ''} maxlength={160} placeholder="图片说明 alt（可选）" autocomplete="off" />
+                        <button class="btn btn-sm ghost" type="submit">保存说明</button>
+                      </form>
                       <div class="img-actions">
                         <button type="button" class="btn btn-sm ghost copy-btn" data-copy={copyUrl}>复制链接</button>
                         <form method="post" action="/admin/images/delete" class="inline-form" data-confirm="确定删除这张图片？已在文章或商品里引用的地方会裂图。">

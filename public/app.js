@@ -37,7 +37,14 @@
     var btn = e.target.closest('.copy-btn');
     if (!btn) return;
     var text = btn.getAttribute('data-copy') || '';
-    if (text.charAt(0) === '/' && text.charAt(1) !== '/') text = window.location.origin + text;
+    if (btn.hasAttribute('data-copy-code')) {
+      var block = btn.closest('.codeblock');
+      var codeEl = block ? block.querySelector('pre code') : null;
+      text = codeEl ? codeEl.textContent : '';
+      if (!text) return;
+      text = text.replace(/\n$/, '');
+    }
+    if (!btn.hasAttribute('data-copy-code') && text.charAt(0) === '/' && text.charAt(1) !== '/') text = window.location.origin + text;
     var done = function () { markCopied(btn); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
@@ -116,11 +123,36 @@
   });
 }());
 
+// Compress big raster images in the browser before uploading (keeps GIF / AVIF untouched).
+async function compressImage(file) {
+  if (!file || !/^image\/(jpeg|png|webp)$/i.test(file.type || '')) return file;
+  if (file.size <= 1.2 * 1024 * 1024) return file;
+  try {
+    var bmp = await createImageBitmap(file);
+    var max = 2400;
+    var scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    var w = Math.max(1, Math.round(bmp.width * scale));
+    var h = Math.max(1, Math.round(bmp.height * scale));
+    var canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.drawImage(bmp, 0, 0, w, h);
+    var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, 'image/webp', 0.86); });
+    if (!blob || blob.size >= file.size) return file;
+    var name = (file.name || 'image').replace(/\.[^.]+$/, '') + '.webp';
+    return new File([blob], name, { type: 'image/webp' });
+  } catch (err) {
+    return file;
+  }
+}
+
 // Image upload to R2 (admin forms): cover fields + insert into Markdown editors.
 (function () {
   async function uploadImage(file) {
+    var prepared = await compressImage(file);
     var fd = new FormData();
-    fd.append('file', file);
+    fd.append('file', prepared, prepared.name || file.name);
     var res = await fetch('/admin/upload', { method: 'POST', body: fd });
     var data = null;
     try { data = await res.json(); } catch (err) {}
@@ -172,8 +204,9 @@
 // Image library (admin → 图片): multi-file upload + drag & drop onto the dropzone.
 (function () {
   async function uploadOne(file) {
+    var prepared = await compressImage(file);
     var fd = new FormData();
-    fd.append('file', file);
+    fd.append('file', prepared, prepared.name || file.name);
     var res = await fetch('/admin/upload', { method: 'POST', body: fd });
     var data = null;
     try { data = await res.json(); } catch (err) {}
@@ -281,6 +314,65 @@
   window.addEventListener('resize', update);
   update();
 })();
+
+// Article image lightbox: click any prose image to zoom, Esc / backdrop / button closes.
+(function () {
+  var overlay = null;
+  var imgEl = null;
+  var closeBtn = null;
+  var lastFocus = null;
+
+  function ensure() {
+    if (overlay) return;
+    overlay = document.createElement('div');
+    overlay.className = 'img-lightbox';
+    overlay.hidden = true;
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', '图片预览');
+    imgEl = document.createElement('img');
+    imgEl.alt = '';
+    closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'img-lightbox-close';
+    closeBtn.setAttribute('aria-label', '关闭图片预览');
+    closeBtn.textContent = '×';
+    overlay.appendChild(imgEl);
+    overlay.appendChild(closeBtn);
+    document.body.appendChild(overlay);
+    closeBtn.addEventListener('click', hide);
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) hide(); });
+  }
+
+  function show(src, alt) {
+    ensure();
+    lastFocus = document.activeElement;
+    imgEl.src = src;
+    imgEl.alt = alt || '';
+    overlay.hidden = false;
+    try { closeBtn.focus(); } catch (err) {}
+  }
+
+  function hide() {
+    if (!overlay || overlay.hidden) return;
+    overlay.hidden = true;
+    imgEl.removeAttribute('src');
+    if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (err) {} }
+    lastFocus = null;
+  }
+
+  document.addEventListener('click', function (e) {
+    var img = e.target.closest && e.target.closest('.prose img');
+    if (!img || img.closest('a')) return;
+    show(img.currentSrc || img.src, img.alt);
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (!overlay || overlay.hidden) return;
+    if (e.key === 'Escape') { e.preventDefault(); hide(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); try { closeBtn.focus(); } catch (err) {} }
+  });
+}());
 
 function fallbackCopy(text, cb) {
   var ta = document.createElement('textarea');

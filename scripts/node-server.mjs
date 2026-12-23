@@ -253,6 +253,8 @@ export async function startServer({ port = 8787, dbFile = ':memory:', env = {} }
     server,
     d1,
     r2,
+    worker: app,
+    env: workerEnv,
     port: actualPort,
     base: `http://127.0.0.1:${actualPort}`,
     close: () => new Promise((resolve) => server.close(() => { d1.close(); resolve() })),

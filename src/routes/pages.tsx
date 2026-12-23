@@ -1,21 +1,47 @@
 import { Hono } from 'hono'
-import type { AppEnv, Category, Post, Product, User } from '../lib/core'
+import type { Context } from 'hono'
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
+import type { AppEnv, Category, Order, Post, Product, User } from '../lib/core'
 import {
+  bjDay,
+  csvCell,
   fmtDate,
   fmtDateTime,
   getSettings,
   nowIso,
   parseTags,
   plainText,
+  randomString,
   safeNext,
+  sha256Hex,
   slugClean,
   str,
+  toInt,
   truncate,
 } from '../lib/core'
 import { hashPassword, verifyPassword, createSession, destroySession, sessionToken, setSessionCookie, clearSessionCookie, tooManyLoginAttempts, recordLoginFailure, clearLoginFailures, originOk } from '../lib/auth'
 import { Layout, noticeFrom, withMsg } from '../lib/layout'
-import { renderMarkdown } from '../lib/markdown'
-import { purchaseProduct, redeemPointsCode } from '../lib/shop'
+import { renderMarkdown, renderMarkdownWithToc } from '../lib/markdown'
+import { checkCoupon, purchaseProduct, redeemPointsCode } from '../lib/shop'
+import {
+  audit,
+  bumpCacheVersion,
+  clientIp,
+  consumeAuthToken,
+  createAuthToken,
+  notifyAdmin,
+  overLimit,
+  peekAuthToken,
+  peekAuthTokenAny,
+  markTokenUsed,
+  recordAttempt,
+  clearAttempts,
+  sendMail,
+  verifyTurnstile,
+  visitorHash,
+  deleteKeys,
+} from '../lib/ops'
+import { consumeRecoveryCode, generateRecoveryCodes, generateTotpSecret, otpauthUri, verifyTotp } from '../lib/totp'
 
 /** 登录 / 注册错误码 → 文案 + 需要标红的字段（URL 里只传短码，文案在服务端映射） */
 const AUTH_ERRORS: Record<string, { msg: string; fields: Array<'email' | 'password'> }> = {
@@ -25,6 +51,9 @@ const AUTH_ERRORS: Record<string, { msg: string; fields: Array<'email' | 'passwo
   weak_password: { msg: '密码至少 8 位，请换一个更长一点的密码。', fields: ['password'] },
   email_exists: { msg: '该邮箱已注册，请直接登录。', fields: ['email'] },
   register_failed: { msg: '注册失败，请重试。', fields: [] },
+  captcha: { msg: '人机验证未通过，请重新验证后再试。', fields: [] },
+  twofa: { msg: '两步验证码不正确或已过期，请重新输入。', fields: [] },
+  token: { msg: '链接无效或已过期，请重新发起。', fields: [] },
 }
 
 function authNotice(query: (k: string) => string | undefined): {
@@ -35,6 +64,75 @@ function authNotice(query: (k: string) => string | undefined): {
   const { ok, err } = noticeFrom(query)
   const hit = err ? AUTH_ERRORS[err] : undefined
   return { ok, err: err ? (hit ? hit.msg : err) : undefined, invalid: hit ? hit.fields : [] }
+}
+
+const TWOFA_COOKIE = 'nxz_2fa'
+const PAGE_SIZE = 9
+const SEARCH_PAGE_SIZE = 20
+
+function pageOf(c: Context<AppEnv>): number {
+  const n = toInt(c.req.query('page'), 1)
+  return Math.min(1000, Math.max(1, n))
+}
+
+function pagerHref(basePath: string, params: Record<string, string | undefined>, page: number): string {
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v) sp.set(k, v)
+  if (page > 1) sp.set('page', String(page))
+  const qs = sp.toString()
+  return `${basePath}${qs ? `?${qs}` : ''}`
+}
+
+function Pager({ page, totalPages, basePath, params }: { page: number; totalPages: number; basePath: string; params?: Record<string, string | undefined> }) {
+  if (totalPages <= 1) return null
+  const prev = page > 1 ? pagerHref(basePath, params || {}, page - 1) : ''
+  const next = page < totalPages ? pagerHref(basePath, params || {}, page + 1) : ''
+  const pages: number[] = []
+  for (let i = 1; i <= totalPages; i++) {
+    if (i === 1 || i === totalPages || Math.abs(i - page) <= 2) pages.push(i)
+  }
+  return (
+    <nav class="pager" aria-label="分页导航">
+      {prev ? <a class="btn ghost btn-sm" href={prev} rel="prev">← 上一页</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">← 上一页</span>}
+      <span class="pager-nums">
+        {pages.map((n, idx) => (
+          <>
+            {idx > 0 && n - pages[idx - 1] > 1 ? <span class="muted" aria-hidden="true">…</span> : null}
+            {n === page ? (
+              <span class="btn btn-sm current" aria-current="page">{n}</span>
+            ) : (
+              <a class="btn ghost btn-sm" href={pagerHref(basePath, params || {}, n)} aria-label={`第 ${n} 页`}>{n}</a>
+            )}
+          </>
+        ))}
+      </span>
+      {next ? <a class="btn ghost btn-sm" href={next} rel="next">下一页 →</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">下一页 →</span>}
+      <span class="pager-info muted small">第 {page} / {totalPages} 页</span>
+    </nav>
+  )
+}
+
+/** Turnstile widget: only rendered when TURNSTILE_SITE_KEY is configured. */
+function TurnstileBox({ env }: { env: AppEnv['Bindings'] }) {
+  if (!env.TURNSTILE_SITE_KEY) return null
+  return (
+    <div class="turnstile-box">
+      <div class="cf-turnstile" data-sitekey={env.TURNSTILE_SITE_KEY} />
+      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer />
+    </div>
+  )
+}
+
+async function ensureInviteCode(db: AppEnv['Bindings']['DB'], user: User): Promise<string> {
+  if (user.invite_code) return user.invite_code
+  for (let i = 0; i < 5; i++) {
+    const code = randomString('ABCDEFGHJKMNPQRSTUVWXYZ23456789', 8)
+    const exists = await db.prepare('SELECT id FROM users WHERE invite_code = ?').bind(code).first()
+    if (exists) continue
+    await db.prepare('UPDATE users SET invite_code = ? WHERE id = ?').bind(code, user.id).run()
+    return code
+  }
+  return ''
 }
 
 export function registerPages(app: Hono<AppEnv>): void {
@@ -84,6 +182,22 @@ export function registerPages(app: Hono<AppEnv>): void {
       .all<{ tags: string }>()
     const countOf = async (sql: string) => (await db.prepare(sql).first<{ n: number }>())?.n ?? 0
     const totalPosts = await countOf("SELECT COUNT(*) AS n FROM posts WHERE status = 'published'")
+    const { results: hotRows } = await db
+      .prepare("SELECT slug, title, views FROM posts WHERE status = 'published' ORDER BY views DESC, id DESC LIMIT 5")
+      .all<{ slug: string; title: string; views: number }>()
+    const hotPosts = hotRows ?? []
+    const siteOrigin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const homeJsonLd = JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'WebSite',
+      name: settings.site_name || '逆行者AI',
+      url: `${siteOrigin}/`,
+      potentialAction: {
+        '@type': 'SearchAction',
+        target: { '@type': 'EntryPoint', urlTemplate: `${siteOrigin}/search?q={search_term_string}` },
+        'query-input': 'required name=search_term_string',
+      },
+    })
 
     const tagCount = new Map<string, number>()
     for (const row of tagRows ?? []) {
@@ -108,13 +222,13 @@ export function registerPages(app: Hono<AppEnv>): void {
     const shopIntro = truncate(settings.shop_intro || '兑换码换积分，积分换卡密。自动发货，不接支付。', 56)
 
     return c.html(
-      <Layout
+      <Layout nonce={c.get('nonce')}
         settings={settings}
         user={user}
         active="home"
         chrome="home"
         homeMeta={{ posts: totalPosts, topics: categories.map((ct) => ct.name) }}
-        seo={{ path: '/', description: settings.hero_desc }}
+        seo={{ path: '/', description: settings.hero_desc, jsonLd: homeJsonLd }}
       >
         {/* 头版 */}
         <section class="lead" aria-labelledby="home-h1">
@@ -228,6 +342,22 @@ export function registerPages(app: Hono<AppEnv>): void {
               <p class="about-txt"><b>{siteName}</b>，独立开发者。喜欢把复杂的工具拆开看清楚，再用最简单的方式跑通。</p>
             </div>
 
+            {hotPosts.length > 0 ? (
+              <div class="rail-box">
+                <h3>热门文章</h3>
+                <ol class="rail-rank">
+                  {hotPosts.map((hp) => (
+                    <li>
+                      <a href={`/blog/${encodeURIComponent(hp.slug)}`}>
+                        <span>{hp.title}</span>
+                        <b>{hp.views} 阅读</b>
+                      </a>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+
             {hotTags.length > 0 ? (
               <div class="rail-box">
                 <h3>热门标签</h3>
@@ -283,34 +413,38 @@ export function registerPages(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const q = (c.req.query('q') || '').trim().slice(0, 60)
+    const page = pageOf(c)
     let posts: Post[] = []
     let products: Product[] = []
+    let postsTotal = 0
+    let productsTotal = 0
     if (q) {
       const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`
+      const from = `FROM posts p LEFT JOIN categories c ON c.id = p.category_id
+           WHERE p.status = 'published'
+             AND (p.title LIKE ? ESCAPE '\\' OR p.excerpt LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\' OR p.tags LIKE ? ESCAPE '\\' OR COALESCE(c.name, '') LIKE ? ESCAPE '\\')`
+      postsTotal = (await db.prepare(`SELECT COUNT(*) AS n ${from}`).bind(like, like, like, like, like).first<{ n: number }>())?.n ?? 0
       const { results: pr } = await db
         .prepare(
-          `SELECT p.*, c.name AS category_name, c.slug AS category_slug
-           FROM posts p LEFT JOIN categories c ON c.id = p.category_id
-           WHERE p.status = 'published'
-             AND (p.title LIKE ? ESCAPE '\\' OR p.excerpt LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\' OR p.tags LIKE ? ESCAPE '\\' OR COALESCE(c.name, '') LIKE ? ESCAPE '\\')
-           ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 20`,
+          `SELECT p.*, c.name AS category_name, c.slug AS category_slug ${from}
+           ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT ? OFFSET ?`,
         )
-        .bind(like, like, like, like, like)
+        .bind(like, like, like, like, like, SEARCH_PAGE_SIZE, (page - 1) * SEARCH_PAGE_SIZE)
         .all<Post>()
       posts = pr ?? []
+      const pWhere = `FROM products WHERE status = 'active'
+             AND (title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')`
+      productsTotal = (await db.prepare(`SELECT COUNT(*) AS n ${pWhere}`).bind(like, like, like, like).first<{ n: number }>())?.n ?? 0
       const { results: pd } = await db
-        .prepare(
-          `SELECT * FROM products WHERE status = 'active'
-             AND (title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')
-           ORDER BY sort DESC, id DESC LIMIT 12`,
-        )
-        .bind(like, like, like)
+        .prepare(`SELECT * ${pWhere} ORDER BY sort DESC, id DESC LIMIT 12`)
+        .bind(like, like, like, like)
         .all<Product>()
       products = pd ?? []
     }
-    const total = posts.length + products.length
+    const total = postsTotal + productsTotal
+    const totalPages = Math.max(1, Math.ceil(postsTotal / SEARCH_PAGE_SIZE))
     return c.html(
-      <Layout title={q ? `搜索：${q}` : '搜索'} settings={settings} user={c.get('user')} active="search" seo={{ path: q ? `/search?q=${encodeURIComponent(q)}` : '/search', noindex: true }}>
+      <Layout nonce={c.get('nonce')} title={q ? `搜索：${q}` : '搜索'} settings={settings} user={c.get('user')} active="search" seo={{ path: q ? `/search?q=${encodeURIComponent(q)}` : '/search', noindex: true }}>
         <div class="page-head">
           <h1>搜索</h1>
           <p class="muted">在文章和商品里找找看。</p>
@@ -325,6 +459,7 @@ export function registerPages(app: Hono<AppEnv>): void {
             <div class="cat-bar">
               <a class="cat-chip" href="/blog">全部文章</a>
               <a class="cat-chip" href="/shop">积分商城</a>
+              <a class="cat-chip" href="/tags">全部标签</a>
               <a class="cat-chip" href="/blog?tag=AI">#AI</a>
             </div>
           </div>
@@ -339,23 +474,24 @@ export function registerPages(app: Hono<AppEnv>): void {
           </div>
         ) : (
           <>
-            <p class="search-summary muted small">关键词「{q}」共找到 {total} 条结果</p>
+            <p class="search-summary muted small">关键词「{q}」共找到 {total} 条结果（文章 {postsTotal} · 商品 {productsTotal}）</p>
             {posts.length > 0 ? (
               <section class="section">
                 <div class="section-head">
-                  <h2>文章 <span class="count">{posts.length}</span></h2>
+                  <h2>文章 <span class="count">{postsTotal}</span></h2>
                 </div>
                 <div class="post-grid">
                   {posts.map((p) => (
                     <PostCard post={p} />
                   ))}
                 </div>
+                <Pager page={page} totalPages={totalPages} basePath="/search" params={{ q }} />
               </section>
             ) : null}
             {products.length > 0 ? (
               <section class="section">
                 <div class="section-head">
-                  <h2>商品 <span class="count">{products.length}</span></h2>
+                  <h2>商品 <span class="count">{productsTotal}</span></h2>
                 </div>
                 <div class="product-grid">
                   {products.map((p) => (
@@ -420,25 +556,113 @@ ${items}
     const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
     const { results: posts } = await db.prepare("SELECT slug, published_at, updated_at FROM posts WHERE status = 'published' ORDER BY published_at DESC").all<{ slug: string; published_at: string | null; updated_at: string }>()
     const { results: products } = await db.prepare("SELECT slug, updated_at FROM products WHERE status = 'active' ORDER BY id DESC").all<{ slug: string; updated_at: string }>()
+    const { results: cats } = await db
+      .prepare("SELECT c.slug, MAX(p.updated_at) AS updated_at FROM categories c JOIN posts p ON p.category_id = c.id AND p.status = 'published' GROUP BY c.id, c.slug")
+      .all<{ slug: string; updated_at: string }>()
+    const { results: tagRows } = await db.prepare("SELECT tags FROM posts WHERE status = 'published' AND tags != ''").all<{ tags: string }>()
+    const tagSet = new Set<string>()
+    for (const row of tagRows ?? []) for (const t of parseTags(row.tags)) tagSet.add(t)
     const url = (loc: string, lastmod?: string | null) => `  <url><loc>${loc}</loc>${lastmod ? `<lastmod>${lastmod.slice(0, 10)}</lastmod>` : ''}</url>`
     const rows = [
       url(`${origin}/`),
       url(`${origin}/blog`),
       url(`${origin}/shop`),
+      url(`${origin}/tags`),
+      url(`${origin}/about`),
+      url(`${origin}/shipping`),
+      url(`${origin}/privacy`),
+      url(`${origin}/terms`),
       ...(posts ?? []).map((p) => url(`${origin}/blog/${encodeURIComponent(p.slug)}`, p.published_at || p.updated_at)),
+      ...(cats ?? []).map((ct) => url(`${origin}/category/${encodeURIComponent(ct.slug)}`, ct.updated_at)),
+      ...[...tagSet].sort().map((t) => url(`${origin}/tag/${encodeURIComponent(t)}`)),
       ...(products ?? []).map((p) => url(`${origin}/shop/${encodeURIComponent(p.slug)}`, p.updated_at)),
     ].join('\n')
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${rows}\n</urlset>`
     return c.body(xml, 200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600' })
   })
 
+  app.get('/robots.txt', async (c) => {
+    const settings = await getSettings(c.env.DB)
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const body = [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /admin',
+      'Disallow: /me',
+      'Disallow: /login',
+      'Disallow: /register',
+      'Disallow: /forgot',
+      'Disallow: /reset',
+      'Disallow: /setup',
+      'Disallow: /api/',
+      'Disallow: /mcp',
+      'Disallow: /search',
+      '',
+      `Sitemap: ${origin}/sitemap.xml`,
+      '',
+    ].join('\n')
+    return c.body(body, 200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=3600' })
+  })
 
-  // ---------- Blog ----------
-  app.get('/blog', async (c) => {
+  // ---------- Static / compliance pages ----------
+  const STATIC_PAGES: Array<{ path: string; key: string; title: string; desc: string }> = [
+    { path: '/about', key: 'about_text', title: '关于本站', desc: '关于逆行者AI 博客与积分商城' },
+    { path: '/shipping', key: 'shipping_text', title: '发货与兑换说明', desc: '积分、兑换码与数字商品的发货说明' },
+    { path: '/privacy', key: 'privacy_text', title: '隐私政策', desc: '我们如何收集与保护你的信息' },
+    { path: '/terms', key: 'terms_text', title: '服务条款', desc: '使用本站服务的约定' },
+  ]
+  for (const pg of STATIC_PAGES) {
+    app.get(pg.path, async (c) => {
+      const settings = await getSettings(c.env.DB)
+      const html = renderMarkdown(settings[pg.key] || '')
+      return c.html(
+        <Layout nonce={c.get('nonce')} title={pg.title} settings={settings} user={c.get('user')} seo={{ path: pg.path, description: pg.desc }}>
+          <div class="page-head">
+            <h1>{pg.title}</h1>
+            <p class="muted">{pg.desc}</p>
+          </div>
+          <article class="article static-page">
+            <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
+          </article>
+        </Layout>,
+      )
+    })
+  }
+
+  // ---------- Tags index ----------
+  app.get('/tags', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
-    const tag = c.req.query('tag')?.trim() || ''
-    const catSlug = c.req.query('category')?.trim() || ''
+    const { results: tagRows } = await db.prepare("SELECT tags FROM posts WHERE status = 'published' AND tags IS NOT NULL AND tags != ''").all<{ tags: string }>()
+    const counts = new Map<string, number>()
+    for (const row of tagRows ?? []) for (const t of parseTags(row.tags)) counts.set(t, (counts.get(t) || 0) + 1)
+    const tags = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="全部标签" settings={settings} user={c.get('user')} active="blog" seo={{ path: '/tags', description: '按标签浏览全部文章' }}>
+        <div class="page-head">
+          <h1>全部标签</h1>
+          <p class="muted">共 {tags.length} 个标签，点击查看对应文章。</p>
+        </div>
+        {tags.length === 0 ? (
+          <p class="empty">还没有标签。</p>
+        ) : (
+          <div class="tag-cloud">
+            {tags.map(([t, n]) => (
+              <a class="tag-chip" href={`/tag/${encodeURIComponent(t)}`}>#{t} <span class="count">{n}</span></a>
+            ))}
+          </div>
+        )}
+        <p class="muted small"><a href="/blog">← 返回博客</a></p>
+      </Layout>,
+    )
+  })
+
+  // ---------- Blog ----------
+  async function renderBlogIndex(c: Context<AppEnv>, opts: { tag: string; catSlug: string; basePath: string; dedicated?: boolean }) {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { tag, catSlug, basePath, dedicated } = opts
+    const page = pageOf(c)
     const { results: catRows } = await db
       .prepare(
         `SELECT c.*, (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.status = 'published') AS post_count
@@ -450,15 +674,19 @@ ${items}
     const where: string[] = ["p.status = 'published'"]
     const binds: Array<string | number> = []
     if (activeCat) { where.push('p.category_id = ?'); binds.push(activeCat.id) }
-    if (tag) { where.push("(',' || p.tags || ',') LIKE ?"); binds.push(`%${tag}%`) }
+    if (tag) { where.push("(',' || p.tags || ',') LIKE ?"); binds.push(`%,${tag},%`) }
+    const whereSql = where.join(' AND ')
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM posts p LEFT JOIN categories c ON c.id = p.category_id WHERE ${whereSql}`).bind(...binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const safePage = Math.min(page, totalPages)
     const { results: posts } = await db
       .prepare(
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM posts p LEFT JOIN categories c ON c.id = p.category_id
-         WHERE ${where.join(' AND ')}
-         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC`,
+         WHERE ${whereSql}
+         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT ? OFFSET ?`,
       )
-      .bind(...binds)
+      .bind(...binds, PAGE_SIZE, (safePage - 1) * PAGE_SIZE)
       .all<Post>()
     const totalPublished = categoryList.reduce((n, ct) => n + (ct.post_count || 0), 0)
     const linkFor = (params: { category?: string; tag?: string }) => {
@@ -468,14 +696,15 @@ ${items}
       const qs = sp.toString()
       return `/blog${qs ? `?${qs}` : ''}`
     }
-    const seoPath = linkFor({ category: activeCat?.slug, tag })
+    const seoPath = dedicated ? basePath : linkFor({ category: activeCat?.slug, tag })
     const pageTitle = tag ? `标签：${tag}` : activeCat ? `分类：${activeCat.name}` : '博客'
     const seoDesc = tag ? `标签 #${tag} 下的全部文章` : activeCat ? activeCat.description || `${activeCat.name} 分类下的全部文章` : undefined
+    const pagerParams = dedicated ? {} : { category: activeCat?.slug, tag }
     return c.html(
-      <Layout title={pageTitle} settings={settings} user={c.get('user')} active="blog" seo={{ path: seoPath, description: seoDesc }}>
+      <Layout nonce={c.get('nonce')} title={pageTitle} settings={settings} user={c.get('user')} active="blog" seo={{ path: seoPath, description: seoDesc }}>
         <div class="page-head">
-          <h1>{activeCat ? activeCat.name : '博客'}</h1>
-          <p class="muted">{activeCat ? activeCat.description || `「${activeCat.name}」分类下的文章。` : 'AI 实战、工具折腾与思考记录。'}</p>
+          <h1>{tag ? `#${tag}` : activeCat ? activeCat.name : '博客'}</h1>
+          <p class="muted">{tag ? `标签「${tag}」下的文章，共 ${total} 篇。` : activeCat ? activeCat.description || `「${activeCat.name}」分类下的文章。` : 'AI 实战、工具折腾与思考记录。'}</p>
         </div>
         {categoryList.length > 0 ? (
           <div class="cat-bar">
@@ -485,6 +714,7 @@ ${items}
                 {ct.name} <span class="count">{ct.post_count}</span>
               </a>
             ))}
+            <a class="cat-chip" href="/tags">全部标签 →</a>
           </div>
         ) : null}
         {tag || activeCat ? (
@@ -499,14 +729,29 @@ ${items}
         {posts.length === 0 ? (
           <p class="empty">{tag || activeCat ? '当前筛选下暂无文章。' : '暂时没有文章。'}</p>
         ) : (
-          <div class="post-grid">
-            {posts.map((p) => (
-              <PostCard post={p} />
-            ))}
-          </div>
+          <>
+            <div class="post-grid">
+              {posts.map((p) => (
+                <PostCard post={p} />
+              ))}
+            </div>
+            <Pager page={safePage} totalPages={totalPages} basePath={basePath} params={pagerParams} />
+          </>
         )}
       </Layout>,
     )
+  }
+
+  app.get('/blog', (c) =>
+    renderBlogIndex(c, { tag: (c.req.query('tag') || '').trim(), catSlug: (c.req.query('category') || '').trim(), basePath: '/blog' }),
+  )
+  app.get('/tag/:tag', (c) => {
+    const tag = c.req.param('tag').trim()
+    return renderBlogIndex(c, { tag, catSlug: '', basePath: `/tag/${encodeURIComponent(tag)}`, dedicated: true })
+  })
+  app.get('/category/:slug', (c) => {
+    const slug = c.req.param('slug').trim()
+    return renderBlogIndex(c, { tag: '', catSlug: slug, basePath: `/category/${encodeURIComponent(slug)}`, dedicated: true })
   })
 
   app.get('/blog/:slug', async (c) => {
@@ -516,14 +761,32 @@ ${items}
       .prepare(
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM posts p LEFT JOIN categories c ON c.id = p.category_id
-         WHERE p.slug = ? AND p.status = 'published'`,
+         WHERE p.slug = ?`,
       )
       .bind(c.req.param('slug'))
       .first<Post>()
     if (!post) return c.notFound()
-    await db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(post.id).run()
+    const previewToken = (c.req.query('preview') || '').trim()
+    const isPreview = post.status !== 'published' && !!post.preview_token && previewToken === post.preview_token
+    if (post.status !== 'published' && !isPreview) return c.notFound()
+
+    // 阅读量按「访客 + 自然日」去重，避免刷新刷量
+    let counted = false
+    if (!isPreview) {
+      const day = bjDay()
+      const vh = await visitorHash(clientIp(c), c.req.header('user-agent') || '', day)
+      const ins = await db
+        .prepare('INSERT OR IGNORE INTO post_views (post_id, day, visitor_hash, created_at) VALUES (?, ?, ?, ?)')
+        .bind(post.id, day, vh, nowIso())
+        .run()
+      if ((ins.meta.changes ?? 0) === 1) {
+        await db.prepare('UPDATE posts SET views = views + 1 WHERE id = ?').bind(post.id).run()
+        counted = true
+      }
+    }
+    const views = post.views + (counted ? 1 : 0)
     const tags = parseTags(post.tags || '')
-    const html = renderMarkdown(post.content || '')
+    const { html, toc } = renderMarkdownWithToc(post.content || '')
     const dateRef = post.published_at || post.created_at
     const newerRow = await db
       .prepare("SELECT title, slug FROM posts WHERE status = 'published' AND (published_at > ? OR (published_at = ? AND id > ?)) ORDER BY published_at ASC, id ASC LIMIT 1")
@@ -539,33 +802,97 @@ ${items}
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM posts p LEFT JOIN categories c ON c.id = p.category_id
          WHERE p.status = 'published' AND p.id != ?
-           AND ((? IS NOT NULL AND p.category_id = ?) OR (? != '' AND p.tags LIKE ?))
+           AND ((? IS NOT NULL AND p.category_id = ?) OR (? != '' AND (',' || p.tags || ',') LIKE ?))
          ORDER BY p.published_at DESC, p.id DESC LIMIT 3`,
       )
-      .bind(post.id, post.category_id ?? null, post.category_id ?? null, firstTag, `%${firstTag}%`)
+      .bind(post.id, post.category_id ?? null, post.category_id ?? null, firstTag, `%,${firstTag},%`)
       .all<Post>()
     const related = relatedRows ?? []
+
+    const commentsEnabled = settings.comments_enabled === '1'
+    type CommentRow = { id: number; author_name: string; content: string; created_at: string }
+    const comments: CommentRow[] = commentsEnabled
+      ? ((await db.prepare("SELECT id, author_name, content, created_at FROM comments WHERE post_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 100").bind(post.id).all<CommentRow>()).results ?? [])
+      : []
+    const commenter = c.get('user')
+
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const postUrl = `${origin}/blog/${encodeURIComponent(post.slug)}`
+    const absCover = post.cover ? (/^https?:\/\//.test(post.cover) ? post.cover : `${origin}${post.cover}`) : ''
+    const jsonLd = isPreview
+      ? undefined
+      : JSON.stringify({
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'Article',
+              headline: post.title,
+              description: post.excerpt || truncate(plainText(post.content || ''), 120),
+              image: absCover ? [absCover] : undefined,
+              datePublished: post.published_at || post.created_at,
+              dateModified: post.updated_at || post.published_at || post.created_at,
+              mainEntityOfPage: { '@type': 'WebPage', '@id': postUrl },
+              articleSection: post.category_name || undefined,
+              keywords: tags.length ? tags.join(',') : undefined,
+              author: { '@type': 'Person', name: settings.site_name || '逆行者' },
+              publisher: { '@type': 'Organization', name: settings.site_name || '逆行者AI' },
+            },
+            {
+              '@type': 'BreadcrumbList',
+              itemListElement: [
+                { '@type': 'ListItem', position: 1, name: '首页', item: `${origin}/` },
+                { '@type': 'ListItem', position: 2, name: '博客', item: `${origin}/blog` },
+                ...(post.category_name && post.category_slug
+                  ? [{ '@type': 'ListItem', position: 3, name: post.category_name, item: `${origin}/category/${encodeURIComponent(post.category_slug)}` }]
+                  : []),
+                { '@type': 'ListItem', position: post.category_name ? 4 : 3, name: post.title, item: postUrl },
+              ],
+            },
+          ],
+        })
+
     return c.html(
       <Layout
+        nonce={c.get('nonce')}
         title={post.title}
         settings={settings}
         user={c.get('user')}
         active="blog"
-        seo={{ path: `/blog/${encodeURIComponent(post.slug)}`, description: post.excerpt || truncate(plainText(post.content || ''), 120), image: post.cover || undefined, type: 'article' }}
+        seo={{
+          path: `/blog/${encodeURIComponent(post.slug)}`,
+          description: post.excerpt || truncate(plainText(post.content || ''), 120),
+          image: post.cover || undefined,
+          type: 'article',
+          noindex: isPreview,
+          jsonLd,
+        }}
       >
         <article class="article">
           <a class="back" href="/blog">← 返回博客</a>
+          {isPreview ? <div class="flash err preview-banner" role="status">草稿预览模式：访客访问此链接需带预览 token，发布后才会公开。</div> : null}
           <h1>{post.title}</h1>
           <div class="meta">
             {post.category_name ? <a class="tag cat-tag" href={`/blog?category=${encodeURIComponent(post.category_slug || '')}`}>{post.category_name}</a> : null}
             <span>{fmtDate(post.published_at || post.created_at)}</span>
-            <span>· 阅读 {post.views + 1}</span>
+            <span>· 阅读 {views}</span>
+            <span>· 约 {readMinutes(post.content || '')} 分钟</span>
             {post.pinned ? <span class="badge ok">置顶</span> : null}
+            {post.status !== 'published' ? <span class="badge">草稿</span> : null}
             {tags.map((t) => (
               <a class="tag" href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
             ))}
           </div>
           {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} width="1200" height="675" fetchpriority="high" decoding="async" /> : null}
+          {toc.length >= 3 ? (
+            <nav class="toc" aria-label="文章目录">
+              <strong class="toc-title">本文目录</strong>
+              <ol>
+                {toc.map((it) => (
+                  <li class={`toc-l${it.level}`}><a href={`#${it.id}`}>{it.text}</a></li>
+                ))}
+              </ol>
+            </nav>
+          ) : null}
           <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
         </article>
         {newerRow || olderRow ? (
@@ -584,6 +911,53 @@ ${items}
             ) : null}
           </nav>
         ) : null}
+
+        <section class="section comments" id="comments" aria-label="评论区">
+          <div class="section-head">
+            <h2>评论 <span class="count">{comments.length}</span></h2>
+            <span class="muted small">先审后发，文明交流</span>
+          </div>
+          {comments.length === 0 ? (
+            <p class="empty">还没有评论，来说两句。</p>
+          ) : (
+            <ul class="comment-list">
+              {comments.map((cm) => (
+                <li class="comment" id={`comment-${cm.id}`}>
+                  <div class="comment-head">
+                    <strong>{cm.author_name}</strong>
+                    <span class="muted small">{fmtDateTime(cm.created_at)}</span>
+                  </div>
+                  <p class="comment-body">{cm.content}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+          {!commentsEnabled ? (
+            <p class="muted small">评论已关闭。</p>
+          ) : isPreview ? (
+            <p class="muted small">草稿预览模式下不能提交评论。</p>
+          ) : (
+            <form method="post" action={`/blog/${encodeURIComponent(post.slug)}/comments#comments`} class="form card comment-form">
+              {commenter ? (
+                <p class="muted small">以 <strong>{commenter.nickname || commenter.email.split('@')[0]}</strong> 的身份评论</p>
+              ) : (
+                <div class="grid-2">
+                  <label>昵称<input type="text" name="name" required maxlength={30} placeholder="怎么称呼你" autocomplete="nickname" /></label>
+                  <label>邮箱（可选，不公开）<input type="email" name="email" maxlength={120} placeholder="you@example.com" autocomplete="email" /></label>
+                </div>
+              )}
+              <label>评论内容
+                <textarea name="content" rows={4} required maxlength={1000} placeholder="说点什么…（最多 1000 字）" autocomplete="off" />
+              </label>
+              <label class="hp-field" aria-hidden="true">网站（不要填写）<input type="text" name="website" tabIndex={-1} autocomplete="off" /></label>
+              <div class="form-actions">
+                <button class="btn" type="submit">提交评论</button>
+                <span class="muted small">提交后需审核通过才会展示。</span>
+              </div>
+            </form>
+          )}
+        </section>
+
         {related.length > 0 ? (
           <section class="section related">
             <div class="section-head">
@@ -608,27 +982,120 @@ ${items}
     )
   })
 
+  app.post('/blog/:slug/comments', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const slug = c.req.param('slug')
+    const back = `/blog/${encodeURIComponent(slug)}`
+    const settings = await getSettings(db)
+    if (settings.comments_enabled !== '1') return c.redirect(withMsg(back, 'err', '评论已关闭'))
+    const post = await db.prepare("SELECT id FROM posts WHERE slug = ? AND status = 'published'").bind(slug).first<{ id: number }>()
+    if (!post) return c.notFound()
+    const form = await c.req.parseBody()
+    // Honeypot: bots fill every field; pretend success but drop it.
+    if (str(form.website).trim()) return c.redirect(withMsg(back, 'ok', '评论已提交，审核后展示') + '#comments')
+    const ip = clientIp(c)
+    const key = `comment:${ip}`
+    if (await overLimit(db, key, 6, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '评论过于频繁，请稍后再试') + '#comments')
+    const user = c.get('user')
+    const name = (str(form.name).trim() || user?.nickname || (user ? user.email.split('@')[0] : '')).slice(0, 30)
+    const email = (str(form.email).trim() || user?.email || '').slice(0, 120)
+    const content = str(form.content).trim()
+    if (!name) return c.redirect(withMsg(back, 'err', '请填写昵称') + '#comments')
+    if (content.length < 2) return c.redirect(withMsg(back, 'err', '评论内容至少 2 个字') + '#comments')
+    if (content.length > 1000) return c.redirect(withMsg(back, 'err', '评论内容不能超过 1000 字') + '#comments')
+    const status = settings.comments_auto_approve === '1' ? 'approved' : 'pending'
+    const ipHash = (await sha256Hex(ip)).slice(0, 16)
+    await db
+      .prepare('INSERT INTO comments (post_id, user_id, author_name, author_email, content, status, ip_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(post.id, user?.id ?? null, name, email, content, status, ipHash, nowIso())
+      .run()
+    await recordAttempt(db, key)
+    await bumpCacheVersion(db)
+    return c.redirect(withMsg(back, 'ok', status === 'approved' ? '评论已发布' : '评论已提交，审核后展示') + '#comments')
+  })
+
   // ---------- Shop ----------
+  const SHOP_PAGE_SIZE = 12
   app.get('/shop', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const cat = str(c.req.query('cat')).trim().slice(0, 40)
+    const sort = str(c.req.query('sort')).trim()
+    const page = pageOf(c)
+    const orderBy =
+      sort === 'price_asc'
+        ? 'price_points ASC, id DESC'
+        : sort === 'price_desc'
+          ? 'price_points DESC, id DESC'
+          : sort === 'old'
+            ? 'id ASC'
+            : 'sort DESC, id DESC'
+    const where = cat ? "status = 'active' AND category = ?" : "status = 'active'"
+    const binds: string[] = cat ? [cat] : []
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM products WHERE ${where}`).bind(...binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / SHOP_PAGE_SIZE))
+    const safePage = Math.min(page, totalPages)
     const { results: products } = await db
-      .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC")
+      .prepare(`SELECT * FROM products WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
+      .bind(...binds, SHOP_PAGE_SIZE, (safePage - 1) * SHOP_PAGE_SIZE)
       .all<Product>()
+    const { results: catRows } = await db
+      .prepare("SELECT category, COUNT(*) AS n FROM products WHERE status = 'active' AND category IS NOT NULL AND category != '' GROUP BY category ORDER BY category")
+      .all<{ category: string; n: number }>()
+    const cats = catRows ?? []
+    const activeTotal = (await db.prepare("SELECT COUNT(*) AS n FROM products WHERE status = 'active'").first<{ n: number }>())?.n ?? 0
+    const link = (nextCat: string, nextSort: string) => {
+      const sp = new URLSearchParams()
+      if (nextCat) sp.set('cat', nextCat)
+      if (nextSort) sp.set('sort', nextSort)
+      const qs = sp.toString()
+      return `/shop${qs ? `?${qs}` : ''}`
+    }
+    const seoPath = cat ? link(cat, '') : '/shop'
     return c.html(
-      <Layout title="积分商城" settings={settings} user={c.get('user')} active="shop" seo={{ path: '/shop', description: settings.shop_intro }}>
+      <Layout nonce={c.get('nonce')} title={cat ? `${cat} · 积分商城` : '积分商城'} settings={settings} user={c.get('user')} active="shop" seo={{ path: seoPath, description: settings.shop_intro }}>
         <div class="page-head">
           <h1>积分商城</h1>
           <p class="muted">{settings.shop_intro}</p>
         </div>
+        {cats.length > 0 ? (
+          <div class="cat-bar">
+            <a class={`cat-chip ${!cat ? 'active' : ''}`} href={link('', sort)} aria-current={!cat ? 'page' : undefined}>
+              全部 <span class="count">{activeTotal}</span>
+            </a>
+            {cats.map((x) => (
+              <a class={`cat-chip ${cat === x.category ? 'active' : ''}`} href={link(x.category, sort)} aria-current={cat === x.category ? 'page' : undefined}>
+                {x.category} <span class="count">{x.n}</span>
+              </a>
+            ))}
+          </div>
+        ) : null}
+        <div class="list-tools">
+          <span class="muted small">共 {total} 件商品{cat ? ` · 分类「${cat}」` : ''}</span>
+          <form method="get" action="/shop" class="sort-form">
+            {cat ? <input type="hidden" name="cat" value={cat} /> : null}
+            <label class="sr-only" for="shop-sort">排序方式</label>
+            <select id="shop-sort" name="sort" class="select-sm">
+              <option value="" selected={!sort || sort === 'new'}>默认排序</option>
+              <option value="price_asc" selected={sort === 'price_asc'}>积分从低到高</option>
+              <option value="price_desc" selected={sort === 'price_desc'}>积分从高到低</option>
+              <option value="old" selected={sort === 'old'}>最早上架</option>
+            </select>
+            <button class="btn btn-sm ghost" type="submit">排序</button>
+          </form>
+        </div>
         {products.length === 0 ? (
           <p class="empty">商城正在上新，暂时还没有可兑换的商品。可以先<a href="/me">用兑换码攒点积分</a>，等商品上架直接来换。</p>
         ) : (
-          <div class="product-grid">
-            {products.map((p) => (
-              <ProductCard product={p} />
-            ))}
-          </div>
+          <>
+            <div class="product-grid">
+              {products.map((p) => (
+                <ProductCard product={p} />
+              ))}
+            </div>
+            <Pager page={safePage} totalPages={totalPages} basePath="/shop" params={{ cat, sort: sort || undefined }} />
+          </>
         )}
       </Layout>,
     )
@@ -647,8 +1114,20 @@ ${items}
     const affordable = user ? user.points >= product.price_points : false
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const descHtml = renderMarkdown(product.description || '')
+    const couponPrefill = str(c.req.query('coupon')).trim().slice(0, 40)
+    const limit = Number(product.limit_per_user || 0)
+    let bought = 0
+    if (user && limit > 0) {
+      const row = await db
+        .prepare("SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND product_id = ? AND status != 'refunded'")
+        .bind(user.id, product.id)
+        .first<{ n: number }>()
+      bought = row?.n ?? 0
+    }
+    const limitReached = limit > 0 && bought >= limit
+    const couponCheck = user && couponPrefill && !soldOut && !limitReached ? await checkCoupon(db, user.id, product, couponPrefill) : null
     return c.html(
-      <Layout title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined }}>
+      <Layout nonce={c.get('nonce')} title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined }}>
         <a class="back" href="/shop">← 返回商城</a>
         <div class="detail-grid">
           <div class="detail-cover">
@@ -666,14 +1145,32 @@ ${items}
               <span class="unit">积分</span>
               <span class={`badge ${soldOut ? 'bad' : 'ok'}`}>{soldOut ? '已售罄' : `库存 ${product.stock === -1 ? '充足' : product.stock}`}</span>
             </div>
+            {product.category ? <p class="muted small">分类：<a href={`/shop?cat=${encodeURIComponent(product.category)}`}>{product.category}</a></p> : null}
+            {couponCheck ? (
+              couponCheck.ok ? (
+                <p class="notice ok small">优惠券可用：立减 {couponCheck.discount} 积分，实付 {Math.max(0, product.price_points - couponCheck.discount)} 积分</p>
+              ) : (
+                <p class="notice err small">优惠券不可用：{couponCheck.error}</p>
+              )
+            ) : null}
             {user ? (
               <form method="post" action={`/shop/${encodeURIComponent(product.slug)}/buy`} class="buy-form">
-                <button class="btn btn-lg" type="submit" disabled={soldOut}>
-                  {soldOut ? '暂时售罄' : `用 ${product.price_points} 积分兑换`}
+                {limitReached ? <p class="notice err small">该商品每人限兑 {limit} 件，你已兑换 {bought} 件，无法再次兑换。</p> : null}
+                {!soldOut && !limitReached ? (
+                  <>
+                    <label class="coupon-field">
+                      优惠券码（可选）
+                      <input type="text" name="coupon" value={couponPrefill} maxlength={40} placeholder="没有就留空" autocomplete="off" autocapitalize="characters" spellcheck={false} />
+                    </label>
+                    <TurnstileBox env={c.env} />
+                  </>
+                ) : null}
+                <button class="btn btn-lg" type="submit" disabled={soldOut || limitReached}>
+                  {soldOut ? '暂时售罄' : limitReached ? '已达限购上限' : `用 ${product.price_points} 积分兑换`}
                 </button>
                 <p class="muted small">
                   当前积分：<strong>{user.points}</strong>
-                  {!soldOut && !affordable ? (
+                  {!soldOut && !limitReached && !affordable ? (
                     <>
                       （还差 {product.price_points - user.points} 积分，<a href="/me">去兑换积分</a>）
                     </>
@@ -686,10 +1183,27 @@ ${items}
                 <p class="muted small">还没有账号？<a href={`/register?next=${encodeURIComponent(`/shop/${product.slug}`)}`}>立即注册</a></p>
               </div>
             )}
+            {soldOut ? (
+              <form method="post" action={`/shop/${encodeURIComponent(product.slug)}/alert`} class="alert-form">
+                <strong>到货提醒</strong>
+                <p class="muted small">补货后我们会发邮件通知你，同一邮箱不用重复订阅。</p>
+                <label>
+                  邮箱
+                  <input type="email" name="email" required value={user ? user.email : ''} placeholder="you@example.com" autocomplete="email" />
+                </label>
+                <button class="btn ghost" type="submit">到货后提醒我</button>
+              </form>
+            ) : null}
             <ul class="facts">
               <li>交付方式：{product.delivery_type === 'card' ? '自动发卡密' : '积分兑换后直接展示内容'}</li>
+              {limit > 0 ? (
+                <li>
+                  每人限兑 {limit} 件
+                  {user && bought > 0 ? `（你已兑换 ${bought} 件）` : ''}
+                </li>
+              ) : null}
+              <li>有优惠券可在上方填写券码，兑换时直接抵扣积分</li>
               <li>兑换后可在「个人中心 → 我的订单」随时查看</li>
-              <li>积分通过兑换码充值，联系站长购买兑换码</li>
             </ul>
           </div>
         </div>
@@ -701,6 +1215,24 @@ ${items}
     )
   })
 
+  app.post('/shop/:slug/alert', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const slug = c.req.param('slug')
+    const back = `/shop/${encodeURIComponent(slug)}`
+    const product = await db.prepare("SELECT id FROM products WHERE slug = ? AND status = 'active'").bind(slug).first<{ id: number }>()
+    if (!product) return c.redirect(withMsg('/shop', 'err', '商品不存在或已下架'))
+    const form = await c.req.parseBody()
+    const user = c.get('user')
+    const email = (str(form.email).trim() || (user ? user.email : '')).toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg(back, 'err', '邮箱格式不正确，请检查后重试'))
+    const ip = clientIp(c)
+    if (await overLimit(db, `alert:${ip}`, 8, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
+    const res = await db.prepare('INSERT OR IGNORE INTO stock_alerts (product_id, email, created_at) VALUES (?, ?, ?)').bind(product.id, email, nowIso()).run()
+    await recordAttempt(db, `alert:${ip}`)
+    return c.redirect(withMsg(back, 'ok', (res.meta.changes ?? 0) === 1 ? '已订阅到货提醒，补货后会发邮件通知你' : '你已经订阅过这件商品的到货提醒了'))
+  })
+
   app.post('/shop/:slug/buy', async (c) => {
     const user = c.get('user')
     const slug = c.req.param('slug')
@@ -708,13 +1240,34 @@ ${items}
     if (!originOk(c)) return c.text('Forbidden', 403)
     if (!user) return c.redirect(`/login?next=${encodeURIComponent(back)}`)
     const db = c.env.DB
-    const product = await db
-      .prepare("SELECT * FROM products WHERE slug = ? AND status = 'active'")
-      .bind(slug)
-      .first<Product>()
+    const form = await c.req.parseBody()
+    const coupon = str(form.coupon).trim().slice(0, 40)
+    const redirectBack = (key: 'ok' | 'err', msg: string) =>
+      c.redirect(withMsg(coupon ? `${back}?coupon=${encodeURIComponent(coupon)}` : back, key, msg))
+    const product = await db.prepare("SELECT * FROM products WHERE slug = ? AND status = 'active'").bind(slug).first<Product>()
     if (!product) return c.redirect(withMsg('/shop', 'err', '商品不存在或已下架'))
-    const result = await purchaseProduct(db, user.id, product)
-    if (!result.ok) return c.redirect(withMsg(back, 'err', result.error))
+    const ip = clientIp(c)
+    if (await overLimit(db, `buy:${user.id}`, 15, 5 * 60 * 1000)) return redirectBack('err', '操作过于频繁，请稍后再试。')
+    if (!(await verifyTurnstile(c.env, str(form['cf-turnstile-response']), ip))) return redirectBack('err', '人机验证未通过，请重新验证后再试。')
+    await recordAttempt(db, `buy:${user.id}`)
+    const result = await purchaseProduct(db, user.id, product, { couponCode: coupon })
+    if (!result.ok) return redirectBack('err', result.error)
+    const settings = await getSettings(db)
+    await bumpCacheVersion(db)
+    const detail = `${product.title} 实付 ${result.paid} 积分${result.discount > 0 ? `（优惠券 ${result.couponCode} 抵扣 ${result.discount}）` : ''}`
+    await audit(db, user, 'shop_buy', result.orderNo, detail, ip)
+    const ctx = waitCtx(c)
+    await notifyAdmin(c.env, `[新订单] ${product.title}`, `用户 ${user.email} 兑换了「${product.title}」，订单号 ${result.orderNo}，${detail}。`, ctx)
+    try {
+      const freshProduct = await db.prepare('SELECT stock FROM products WHERE id = ?').bind(product.id).first<{ stock: number }>()
+      const stock = freshProduct?.stock ?? product.stock
+      const threshold = Math.max(0, Number.parseInt(settings.low_stock_threshold || '3', 10) || 0)
+      if (stock !== -1 && stock >= 0 && stock <= threshold) {
+        await notifyAdmin(c.env, `[低库存提醒] ${product.title} 仅剩 ${stock} 件`, `商品「${product.title}」当前可售库存 ${stock}，请及时补货：/admin/products`, ctx)
+      }
+    } catch {
+      // ignore
+    }
     return c.redirect(withMsg('/me', 'ok', `兑换成功！订单号 ${result.orderNo}，卡密/内容已放到「我的订单」`))
   })
 
@@ -723,9 +1276,11 @@ ${items}
     if (c.get('user')) return c.redirect('/me')
     const settings = await getSettings(c.env.DB)
     const next = safeNext(c.req.query('next'))
+    const ref = (c.req.query('ref') || c.req.query('invite') || '').trim().toUpperCase().slice(0, 12)
     const { ok, err, invalid } = authNotice((k) => c.req.query(k))
+    const inviteeReward = Math.max(0, Number.parseInt(settings.invitee_reward || '0', 10) || 0)
     return c.html(
-      <Layout title="注册" settings={settings} user={null} active="register" ok={ok} err={err}>
+      <Layout nonce={c.get('nonce')} title="注册" settings={settings} user={null} active="register" ok={ok} err={err}>
         <div class="auth-box">
           <h1>注册账号</h1>
           <p class="muted">注册后即可用积分兑换商品。首个注册的用户自动成为管理员。</p>
@@ -743,6 +1298,11 @@ ${items}
               密码（至少 8 位）
               <input type="password" name="password" required minlength={8} autocomplete="new-password" aria-invalid={invalid.includes('password') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
+            <label>
+              邀请码（选填{inviteeReward > 0 ? `，填写可得 ${inviteeReward} 积分` : ''}）
+              <input type="text" name="ref" value={ref} maxlength={12} placeholder="好友的邀请码" autocomplete="off" autocapitalize="characters" spellcheck={false} />
+            </label>
+            <TurnstileBox env={c.env} />
             <button class="btn btn-lg" type="submit">注册</button>
           </form>
           <p class="muted small">
@@ -756,27 +1316,65 @@ ${items}
   app.post('/register', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
+    const settings = await getSettings(db)
     const form = await c.req.parseBody()
     const email = str(form.email).trim().toLowerCase()
     const nickname = str(form.nickname).trim().slice(0, 30)
     const password = str(form.password)
+    const refRaw = (str(form.ref).trim() || str(c.req.query('ref')).trim()).toUpperCase().slice(0, 12)
     const next = safeNext(str(form.next))
-    const back = `/register?next=${encodeURIComponent(next)}`
+    const back = `/register?next=${encodeURIComponent(next)}${refRaw ? `&ref=${encodeURIComponent(refRaw)}` : ''}`
+    const ip = clientIp(c)
+    if (await overLimit(db, `register:${ip}`, 8, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
+      await recordAttempt(db, `register:${ip}`)
       return c.redirect(withMsg(back, 'err', 'bad_email'))
     }
-    if (password.length < 8) return c.redirect(withMsg(back, 'err', 'weak_password'))
+    if (password.length < 8) {
+      await recordAttempt(db, `register:${ip}`)
+      return c.redirect(withMsg(back, 'err', 'weak_password'))
+    }
+    if (!(await verifyTurnstile(c.env, str(form['cf-turnstile-response']), ip))) {
+      await recordAttempt(db, `register:${ip}`)
+      return c.redirect(withMsg(back, 'err', 'captcha'))
+    }
     const exists = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first()
     if (exists) return c.redirect(withMsg(back, 'err', 'email_exists'))
     const countRow = await db.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>()
     const role = (countRow?.n ?? 0) === 0 ? 'admin' : 'user'
     const hash = await hashPassword(password)
     const now = nowIso()
+
+    let inviter: User | null = null
+    if (refRaw) inviter = await db.prepare('SELECT * FROM users WHERE invite_code = ?').bind(refRaw).first<User>()
+    const inviteeReward = inviter ? Math.max(0, Number.parseInt(settings.invitee_reward || '0', 10) || 0) : 0
+    const inviterReward = inviter ? Math.max(0, Number.parseInt(settings.invite_reward || '0', 10) || 0) : 0
+    const inviteCode = await newInviteCode(db)
+
     const created = await db
-      .prepare('INSERT INTO users (email, password_hash, nickname, role, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id')
-      .bind(email, hash, nickname || email.split('@')[0], role, now, now)
+      .prepare('INSERT INTO users (email, password_hash, nickname, role, points, invite_code, invited_by, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+      .bind(email, hash, nickname || email.split('@')[0], role, inviteeReward, inviteCode, inviter?.id ?? null, now, now)
       .first<{ id: number }>()
     if (!created) return c.redirect(withMsg(back, 'err', 'register_failed'))
+
+    if (inviter) {
+      if (inviteeReward > 0) {
+        await db
+          .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'invite', ?, ?, ?)")
+          .bind(created.id, inviteeReward, inviteeReward, refRaw, `受邀注册奖励（邀请码 ${refRaw}）`, now)
+          .run()
+      }
+      if (inviterReward > 0) {
+        await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(inviterReward, inviter.id).run()
+        const freshInviter = await db.prepare('SELECT points FROM users WHERE id = ?').bind(inviter.id).first<{ points: number }>()
+        await db
+          .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'invite', ?, ?, ?)")
+          .bind(inviter.id, inviterReward, freshInviter?.points ?? 0, String(created.id), `邀请好友 ${email} 注册奖励`, now)
+          .run()
+      }
+    }
+    await recordAttempt(db, `register:${ip}`)
+    await audit(db, { id: created.id, email }, 'register', `user:${created.id}`, inviter ? `invited_by=${inviter.id}` : '', ip)
     const session = await createSession(db, created.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
     return c.redirect(next === '/' ? (role === 'admin' ? '/admin' : '/me') : next)
@@ -788,7 +1386,7 @@ ${items}
     const next = safeNext(c.req.query('next'))
     const { ok, err, invalid } = authNotice((k) => c.req.query(k))
     return c.html(
-      <Layout title="登录" settings={settings} user={null} active="login" ok={ok} err={err}>
+      <Layout nonce={c.get('nonce')} title="登录" settings={settings} user={null} active="login" ok={ok} err={err}>
         <div class="auth-box">
           <h1>登录</h1>
           <form method="post" action="/login" class="form">
@@ -804,7 +1402,7 @@ ${items}
             <button class="btn btn-lg" type="submit">登录</button>
           </form>
           <p class="muted small">
-            还没有账号？<a href={`/register?next=${encodeURIComponent(next)}`}>注册一个</a>
+            还没有账号？<a href={`/register?next=${encodeURIComponent(next)}`}>注册一个</a> · <a href="/forgot">忘记密码？</a>
           </p>
         </div>
       </Layout>,
@@ -830,7 +1428,90 @@ ${items}
       return c.redirect(withMsg(back, 'err', 'credentials'))
     }
     await clearLoginFailures(db, attemptKey)
+    if (user.totp_enabled) {
+      const raw = await createAuthToken(db, user.id, 'twofa', 10 * 60 * 1000)
+      const secure = new URL(c.req.url).protocol === 'https:'
+      setCookie(c, TWOFA_COOKIE, raw, { httpOnly: true, sameSite: 'Lax', secure, path: '/', maxAge: 600 })
+      return c.redirect(`/login/2fa?next=${encodeURIComponent(next)}`)
+    }
     await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso(), user.id).run()
+    const session = await createSession(db, user.id, c.req.header('user-agent') || '')
+    setSessionCookie(c, session.token, 30 * 24 * 3600)
+    return c.redirect(next)
+  })
+
+  app.get('/login/2fa', async (c) => {
+    if (c.get('user')) return c.redirect('/me')
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const token = getCookie(c, TWOFA_COOKIE) || ''
+    const row = token ? await peekAuthToken(db, 'twofa', token) : null
+    if (!row) {
+      if (token) deleteCookie(c, TWOFA_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'twofa'))
+    }
+    const next = safeNext(c.req.query('next'))
+    const { ok, err } = authNotice((k) => c.req.query(k))
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="两步验证" settings={settings} user={null} active="login" ok={ok} err={err}>
+        <div class="auth-box">
+          <h1>两步验证</h1>
+          <p class="muted">请输入身份验证器中的 6 位动态验证码；如果手机不在身边，也可以输入一个恢复码。</p>
+          <form method="post" action={`/login/2fa?next=${encodeURIComponent(next)}`} class="form">
+            <label>
+              验证码 / 恢复码
+              <input type="text" name="code" required autocomplete="one-time-code" placeholder="6 位数字，或 xxxxx-xxxxx" spellcheck={false} />
+            </label>
+            <button class="btn btn-lg" type="submit">验证并登录</button>
+          </form>
+          <p class="muted small">
+            <a href="/login">← 返回登录</a>
+          </p>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/login/2fa', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const next = safeNext(str(form.next) || c.req.query('next'))
+    const token = getCookie(c, TWOFA_COOKIE) || ''
+    const back = `/login/2fa?next=${encodeURIComponent(next)}`
+    const row = token ? await peekAuthToken(db, 'twofa', token) : null
+    if (!row) {
+      if (token) deleteCookie(c, TWOFA_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'twofa'))
+    }
+    if (await overLimit(db, `twofa:${row.user_id}`, 10, 15 * 60 * 1000)) return c.redirect(withMsg('/login', 'err', 'rate'))
+    const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(row.user_id).first<User>()
+    if (!user) {
+      deleteCookie(c, TWOFA_COOKIE, { path: '/' })
+      return c.redirect('/login')
+    }
+    const code = str(form.code).trim()
+    const digits = code.replace(/\s+/g, '')
+    let verified = false
+    if (/^\d{6}$/.test(digits) && user.totp_secret && (await verifyTotp(user.totp_secret, digits, 1))) {
+      verified = true
+    } else if (user.totp_recovery) {
+      const remaining = await consumeRecoveryCode(user.totp_recovery, code)
+      if (remaining !== null) {
+        await db.prepare('UPDATE users SET totp_recovery = ? WHERE id = ?').bind(remaining, user.id).run()
+        verified = true
+      }
+    }
+    if (!verified) {
+      await recordAttempt(db, `twofa:${row.user_id}`)
+      return c.redirect(withMsg(back, 'err', 'twofa'))
+    }
+    const consumed = await consumeAuthToken(db, 'twofa', token)
+    if (!consumed) return c.redirect(withMsg('/login', 'err', 'twofa'))
+    deleteCookie(c, TWOFA_COOKIE, { path: '/' })
+    await clearAttempts(db, `twofa:${user.id}`)
+    await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso(), user.id).run()
+    await audit(db, user, 'login_2fa', `user:${user.id}`, '', clientIp(c))
     const session = await createSession(db, user.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
     return c.redirect(next)
@@ -844,6 +1525,119 @@ ${items}
     return c.redirect('/')
   })
 
+  // ---------- Password reset ----------
+  app.get('/forgot', async (c) => {
+    if (c.get('user')) return c.redirect('/me')
+    const settings = await getSettings(c.env.DB)
+    const { ok, err } = authNotice((k) => c.req.query(k))
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="找回密码" settings={settings} user={null} active="login" ok={ok} err={err}>
+        <div class="auth-box">
+          <h1>找回密码</h1>
+          <p class="muted">输入注册邮箱，我们会发送一封包含重置链接的邮件，链接 30 分钟内有效。</p>
+          <form method="post" action="/forgot" class="form">
+            <label>
+              邮箱
+              <input type="email" name="email" required autocomplete="email" placeholder="you@example.com" />
+            </label>
+            <button class="btn btn-lg" type="submit">发送重置链接</button>
+          </form>
+          <p class="muted small">
+            没收到邮件？如果站点尚未配置邮件服务，请联系站长在后台「用户」里为你生成重置链接。<a href="/login">← 返回登录</a>
+          </p>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/forgot', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const email = str(form.email).trim().toLowerCase()
+    const ip = clientIp(c)
+    if (await overLimit(db, `forgot:${ip}`, 5, 15 * 60 * 1000)) return c.redirect(withMsg('/forgot', 'err', '操作过于频繁，请稍后再试。'))
+    await recordAttempt(db, `forgot:${ip}`)
+    const user = email ? await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>() : null
+    if (user) {
+      const settings = await getSettings(db)
+      const raw = await createAuthToken(db, user.id, 'reset', 30 * 60 * 1000)
+      const origin = new URL(c.req.url).origin
+      const link = `${origin}/reset?token=${encodeURIComponent(raw)}`
+      const text = `你好，${user.nickname || user.email}：\n\n我们收到了重置「${settings.site_name || '逆行者AI'}」账号密码的请求。\n请在 30 分钟内打开以下链接设置新密码：\n\n${link}\n\n如果这不是你本人操作，请忽略此邮件，你的密码不会被修改。`
+      if (c.env.RESEND_API_KEY) {
+        await sendMail(c.env, user.email, `[${settings.site_name || '逆行者AI'}] 重置密码`, text, waitCtx(c))
+      }
+      await audit(db, user, 'password_reset_request', `user:${user.id}`, c.env.RESEND_API_KEY ? 'mail queued' : 'mail not configured', ip)
+    }
+    return c.redirect(withMsg('/forgot', 'ok', '如果该邮箱已注册，我们已发送重置链接，请查收邮件（30 分钟内有效）。'))
+  })
+
+  app.get('/reset', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const token = (c.req.query('token') || '').trim()
+    const row = token ? await peekAuthTokenAny(db, ['reset', 'reset_link'], token) : null
+    const { ok, err } = authNotice((k) => c.req.query(k))
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="重置密码" settings={settings} user={null} active="login" ok={ok} err={err}>
+        <div class="auth-box">
+          <h1>重置密码</h1>
+          {row ? (
+            <>
+              <p class="muted">请设置一个新密码（至少 8 位）。重置成功后其他设备上的登录会全部失效。</p>
+              <form method="post" action="/reset" class="form">
+                <input type="hidden" name="token" value={token} />
+                <label>
+                  新密码（至少 8 位）
+                  <input type="password" name="password" required minlength={8} autocomplete="new-password" />
+                </label>
+                <label>
+                  确认新密码
+                  <input type="password" name="confirm" required minlength={8} autocomplete="new-password" />
+                </label>
+                <button class="btn btn-lg" type="submit">保存新密码</button>
+              </form>
+            </>
+          ) : (
+            <>
+              <p class="muted">重置链接无效或已过期。</p>
+              <p>
+                <a class="btn" href="/forgot">重新发送重置链接</a>
+              </p>
+            </>
+          )}
+          <p class="muted small">
+            <a href="/login">← 返回登录</a>
+          </p>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/reset', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const token = str(form.token).trim()
+    const password = str(form.password)
+    const confirm = str(form.confirm)
+    const back = `/reset?token=${encodeURIComponent(token)}`
+    if (password.length < 8) return c.redirect(withMsg(back, 'err', 'weak_password'))
+    if (confirm && confirm !== password) return c.redirect(withMsg(back, 'err', '两次输入的密码不一致'))
+    const row = token ? await peekAuthTokenAny(db, ['reset', 'reset_link'], token) : null
+    if (!row) return c.redirect(withMsg('/reset', 'err', 'token'))
+    const consumed = await markTokenUsed(db, row.id)
+    if (!consumed) return c.redirect(withMsg('/reset', 'err', 'token'))
+    const userId = row.user_id
+    const hash = await hashPassword(password)
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hash, userId).run()
+    await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId).run()
+    await db.prepare("UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND type IN ('reset','reset_link') AND used_at IS NULL").bind(nowIso(), userId).run()
+    await audit(db, { id: userId, email: '' }, 'password_reset', `user:${userId}`, '', clientIp(c))
+    return c.redirect(withMsg('/login', 'ok', '密码已重置，请使用新密码登录'))
+  })
+
   // ---------- Me ----------
   app.get('/me', async (c) => {
     const user = c.get('user')
@@ -851,19 +1645,61 @@ ${items}
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const today = bjDay()
+    const checkinPoints = Math.max(0, Number.parseInt(settings.checkin_points || '0', 10) || 0)
     const { results: orders } = await db
       .prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 50')
       .bind(user.id)
-      .all<{ id: number; order_no: string; product_title: string; points_cost: number; delivery_type: string; delivery_content: string; status: string; created_at: string }>()
+      .all<Order>()
+    const totalOrders = (await db.prepare('SELECT COUNT(*) AS n FROM orders WHERE user_id = ?').bind(user.id).first<{ n: number }>())?.n ?? 0
     const { results: logs } = await db
       .prepare('SELECT * FROM point_logs WHERE user_id = ? ORDER BY id DESC LIMIT 50')
       .bind(user.id)
       .all<{ id: number; delta: number; balance_after: number; type: string; note: string; created_at: string }>()
+
+    // 签到状态与连续天数（北京时间自然日）
+    const { results: dayRows } = await db
+      .prepare('SELECT day FROM checkins WHERE user_id = ? ORDER BY day DESC LIMIT 400')
+      .bind(user.id)
+      .all<{ day: string }>()
+    const daySet = new Set((dayRows ?? []).map((r) => r.day))
+    const checkedToday = daySet.has(today)
+    let streak = 0
+    let cursor = Date.parse(`${today}T00:00:00Z`)
+    if (!checkedToday) cursor -= 86400000
+    while (daySet.has(new Date(cursor).toISOString().slice(0, 10))) {
+      streak++
+      cursor -= 86400000
+    }
+
+    // 邀请信息
+    const inviteCode = await ensureInviteCode(db, user)
+    const origin = new URL(c.req.url).origin
+    const inviteLink = `${origin}/register?ref=${encodeURIComponent(inviteCode)}`
+    const invitedCount = (await db.prepare('SELECT COUNT(*) AS n FROM users WHERE invited_by = ?').bind(user.id).first<{ n: number }>())?.n ?? 0
+    const inviteEarned =
+      (await db.prepare("SELECT COALESCE(SUM(delta), 0) AS s FROM point_logs WHERE user_id = ? AND type = 'invite'").bind(user.id).first<{ s: number }>())?.s ?? 0
+    const inviteReward = Math.max(0, Number.parseInt(settings.invite_reward || '0', 10) || 0)
+    const inviteeReward = Math.max(0, Number.parseInt(settings.invitee_reward || '0', 10) || 0)
+
+    // 可用优惠券
+    const { results: coupons } = await db
+      .prepare(
+        `SELECT c.* FROM coupons c
+         WHERE c.status = 'active' AND (c.expires_at IS NULL OR c.expires_at > ?)
+           AND NOT EXISTS (SELECT 1 FROM coupon_redemptions r WHERE r.coupon_id = c.id AND r.user_id = ?)
+         ORDER BY c.id DESC LIMIT 20`,
+      )
+      .bind(nowIso(), user.id)
+      .all<{ id: number; code: string; name: string; discount_points: number; min_points: number; expires_at: string | null }>()
+
     return c.html(
-      <Layout title="个人中心" settings={settings} user={user} active="me" ok={ok} err={err}>
+      <Layout nonce={c.get('nonce')} title="个人中心" settings={settings} user={user} active="me" ok={ok} err={err}>
         <div class="page-head">
           <h1>个人中心</h1>
-          <p class="muted">{user.nickname || user.email} · {user.email}</p>
+          <p class="muted">
+            {user.nickname || user.email} · {user.email}
+          </p>
         </div>
         <div class="stat-row">
           <div class="stat-card">
@@ -872,24 +1708,94 @@ ${items}
           </div>
           <div class="stat-card">
             <span class="stat-label">已兑换订单</span>
-            <strong class="stat-value">{orders.length}</strong>
+            <strong class="stat-value">{totalOrders}</strong>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">连续签到</span>
+            <strong class="stat-value">
+              {streak}
+              <small> 天</small>
+            </strong>
           </div>
         </div>
+
+        <section class="section card">
+          <h2>每日签到</h2>
+          <p class="muted">
+            每天签到可领 {checkinPoints} 积分。连续签到 {streak} 天{checkedToday ? '，今天已签到。' : '，今天还没签到。'}
+          </p>
+          {checkedToday ? (
+            <button class="btn" type="button" disabled>
+              今日已签到
+            </button>
+          ) : (
+            <form method="post" action="/me/checkin" class="inline-form">
+              <button class="btn" type="submit">签到 +{checkinPoints} 积分</button>
+            </form>
+          )}
+        </section>
 
         <section class="section card">
           <h2>兑换码充值积分</h2>
           <p class="muted">输入你购买的兑换码，积分立即到账。</p>
           <form method="post" action="/me/redeem" class="redeem-form">
-            <label class="sr-only" for="redeem-code">兑换码</label>
+            <label class="sr-only" for="redeem-code">
+              兑换码
+            </label>
             <input id="redeem-code" type="text" name="code" placeholder="NZ-XXXX-XXXX-XXXX" required autocomplete="off" autocapitalize="characters" spellcheck={false} enterkeyhint="done" />
-            <button class="btn" type="submit">兑换积分</button>
+            <button class="btn" type="submit">
+              兑换积分
+            </button>
           </form>
         </section>
+
+        <section class="section card">
+          <h2>邀请好友</h2>
+          <p class="muted small">
+            好友通过你的邀请链接注册，你得 {inviteReward} 积分{inviteeReward > 0 ? `，好友得 ${inviteeReward} 积分` : ''}。已邀请 <strong>{invitedCount}</strong> 人，累计获得 <strong>{inviteEarned}</strong> 积分。
+          </p>
+          <div class="copy-row">
+            <label class="sr-only" for="invite-link">
+              邀请链接
+            </label>
+            <input id="invite-link" type="text" value={inviteLink} readonly autocomplete="off" />
+            <button type="button" class="btn ghost copy-btn" data-copy={inviteLink}>
+              复制链接
+            </button>
+          </div>
+        </section>
+
+        {coupons.length > 0 ? (
+          <section class="section">
+            <h2>我的优惠券</h2>
+            <div class="coupon-list">
+              {coupons.map((cp) => (
+                <div class="coupon-card">
+                  <div>
+                    <strong>{cp.name || cp.code}</strong>
+                    <div class="muted small">
+                      券码：<code>{cp.code}</code>
+                      {cp.min_points > 0 ? ` · 满 ${cp.min_points} 积分可用` : ''}
+                      {cp.expires_at ? ` · ${fmtDate(cp.expires_at)} 到期` : ''}
+                    </div>
+                  </div>
+                  <div class="coupon-value">
+                    -{cp.discount_points}
+                    <small> 积分</small>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p class="muted small">在商品详情页兑换时填写券码即可抵扣。</p>
+          </section>
+        ) : null}
 
         <section class="section">
           <h2>我的订单</h2>
           {orders.length === 0 ? (
-            <p class="empty">还没有兑换记录，去<a href="/shop">积分商城</a>看看。</p>
+            <p class="empty">
+              还没有兑换记录，去<a href="/shop">积分商城</a>看看。
+            </p>
           ) : (
             <div class="order-list">
               {orders.map((o) => (
@@ -897,14 +1803,20 @@ ${items}
                   <div class="order-head">
                     <div>
                       <strong>{o.product_title}</strong>
-                      <div class="muted small">订单号：{o.order_no} · {fmtDateTime(o.created_at)}</div>
+                      {o.status === 'refunded' ? <span class="badge bad">已退款</span> : null}
+                      <div class="muted small">
+                        订单号：{o.order_no} · {fmtDateTime(o.created_at)}
+                        {o.discount_points && o.discount_points > 0 ? ` · 优惠券 ${o.coupon_code} 抵扣 ${o.discount_points}` : ''}
+                      </div>
                     </div>
                     <span class="price-tag">-{o.points_cost} 积分</span>
                   </div>
                   <div class="order-body">
                     <span class="muted small">{o.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：'}</span>
                     <pre class="code-box">{o.delivery_content}</pre>
-                    <button type="button" class="btn btn-sm ghost copy-btn" data-copy={o.delivery_content}>复制内容</button>
+                    <button type="button" class="btn btn-sm ghost copy-btn" data-copy={o.delivery_content}>
+                      复制内容
+                    </button>
                   </div>
                 </div>
               ))}
@@ -913,20 +1825,31 @@ ${items}
         </section>
 
         <section class="section">
-          <h2>积分流水</h2>
+          <div class="section-head">
+            <h2>积分流水</h2>
+            <a class="btn btn-sm ghost" href="/me/points.csv">
+              导出 CSV
+            </a>
+          </div>
           {logs.length === 0 ? (
             <p class="empty">暂无积分记录。</p>
           ) : (
             <div class="table-wrap">
               <table class="table">
                 <thead>
-                  <tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>说明</th></tr>
+                  <tr>
+                    <th>时间</th>
+                    <th>类型</th>
+                    <th>变动</th>
+                    <th>余额</th>
+                    <th>说明</th>
+                  </tr>
                 </thead>
                 <tbody>
                   {logs.map((l) => (
                     <tr>
                       <td>{fmtDateTime(l.created_at)}</td>
-                      <td>{l.type === 'redeem_code' ? '兑换码' : l.type === 'purchase' ? '兑换商品' : l.type === 'admin_adjust' ? '管理员调整' : l.type}</td>
+                      <td>{pointTypeLabel(l.type)}</td>
                       <td class={l.delta >= 0 ? 'plus' : 'minus'}>{l.delta >= 0 ? `+${l.delta}` : l.delta}</td>
                       <td>{l.balance_after}</td>
                       <td>{l.note}</td>
@@ -937,6 +1860,33 @@ ${items}
             </div>
           )}
         </section>
+
+        <section class="section card" id="security">
+          <h2>账号安全</h2>
+          <p class="muted small">
+            两步验证：<strong>{user.totp_enabled ? '已开启' : '未开启'}</strong> ·{' '}
+            <a href="/me/security">{user.totp_enabled ? '管理两步验证' : '开启两步验证'}</a>
+          </p>
+          <form method="post" action="/me/password" class="form">
+            <label>
+              当前密码
+              <input type="password" name="current" required autocomplete="current-password" />
+            </label>
+            <label>
+              新密码（至少 8 位）
+              <input type="password" name="password" required minlength={8} autocomplete="new-password" />
+            </label>
+            <button class="btn" type="submit">
+              修改密码
+            </button>
+          </form>
+          <form method="post" action="/me/logout-all" class="inline-form">
+            <button class="btn ghost" type="submit">
+              退出所有设备
+            </button>
+            <span class="muted small">修改密码或退出所有设备后，其他设备上的登录会立即失效。</span>
+          </form>
+        </section>
       </Layout>,
     )
   })
@@ -945,10 +1895,148 @@ ${items}
     if (!originOk(c)) return c.text('Forbidden', 403)
     const user = c.get('user')
     if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const ip = clientIp(c)
+    if (await overLimit(db, `redeem:${user.id}`, 10, 10 * 60 * 1000)) return c.redirect(withMsg('/me', 'err', '操作过于频繁，请稍后再试。'))
     const form = await c.req.parseBody()
-    const result = await redeemPointsCode(c.env.DB, user.id, str(form.code))
+    await recordAttempt(db, `redeem:${user.id}`)
+    const result = await redeemPointsCode(db, user.id, str(form.code))
     if (!result.ok) return c.redirect(withMsg('/me', 'err', result.error))
+    await audit(db, user, 'redeem_code', `user:${user.id}`, `+${result.points}`, ip)
     return c.redirect(withMsg('/me', 'ok', `兑换成功！+${result.points} 积分，当前余额 ${result.balance}`))
+  })
+
+  app.get('/me/points.csv', async (c) => {
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const { results } = await c.env.DB.prepare('SELECT * FROM point_logs WHERE user_id = ? ORDER BY id DESC LIMIT 5000')
+      .bind(user.id)
+      .all<{ created_at: string; type: string; delta: number; balance_after: number; note: string; ref: string }>()
+    const lines = ['时间,类型,变动,余额,说明,关联单号']
+    for (const r of results ?? []) lines.push([fmtDateTime(r.created_at), pointTypeLabel(r.type), r.delta, r.balance_after, r.note, r.ref].map(csvCell).join(','))
+    return c.body(`\uFEFF${lines.join('\r\n')}\r\n`, 200, {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="points-${user.id}.csv"`,
+      'cache-control': 'private, no-store',
+    })
+  })
+
+  app.post('/me/checkin', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const reward = Math.max(0, Number.parseInt(settings.checkin_points || '0', 10) || 0)
+    const day = bjDay()
+    const now = nowIso()
+    const res = await db.prepare('INSERT OR IGNORE INTO checkins (user_id, day, points, created_at) VALUES (?, ?, ?, ?)').bind(user.id, day, reward, now).run()
+    if ((res.meta.changes ?? 0) !== 1) return c.redirect(withMsg('/me', 'err', '今天已经签到过了，明天再来吧'))
+    if (reward > 0) {
+      await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(reward, user.id).run()
+      const fresh = await db.prepare('SELECT points FROM users WHERE id = ?').bind(user.id).first<{ points: number }>()
+      await db
+        .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'checkin', ?, ?, ?)")
+        .bind(user.id, reward, fresh?.points ?? 0, day, `每日签到 ${day}`, now)
+        .run()
+    }
+    return c.redirect(withMsg('/me', 'ok', reward > 0 ? `签到成功，+${reward} 积分` : '签到成功'))
+  })
+
+  app.post('/me/password', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const form = await c.req.parseBody()
+    const current = str(form.current)
+    const nextPw = str(form.password)
+    const db = c.env.DB
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh || !(await verifyPassword(current, fresh.password_hash))) return c.redirect(withMsg('/me', 'err', '当前密码不正确'))
+    if (nextPw.length < 8) return c.redirect(withMsg('/me', 'err', '新密码至少 8 位'))
+    const hash = await hashPassword(nextPw)
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hash, user.id).run()
+    // 其他设备强制下线，当前设备换发新会话
+    await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run()
+    const session = await createSession(db, user.id, c.req.header('user-agent') || '')
+    setSessionCookie(c, session.token, 30 * 24 * 3600)
+    await audit(db, user, 'password_change', `user:${user.id}`, '', clientIp(c))
+    return c.redirect(withMsg('/me', 'ok', '密码已修改，其他设备上的登录已失效'))
+  })
+
+  app.post('/me/logout-all', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (user) {
+      await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run()
+      await audit(c.env.DB, user, 'logout_all', `user:${user.id}`, '', clientIp(c))
+    }
+    clearSessionCookie(c)
+    return c.redirect(withMsg('/login', 'ok', '已退出所有设备，请重新登录'))
+  })
+
+  // ---------- 2FA management ----------
+  app.get('/me/security', async (c) => {
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me/security')}`)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    return renderSecurityPage(c, user, { ok, err })
+  })
+
+  app.post('/me/security/2fa/enable', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me/security')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const code = str(form.code).replace(/\s+/g, '')
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh?.totp_secret) return c.redirect(withMsg('/me/security', 'err', '请刷新页面生成密钥后再试'))
+    if (fresh.totp_enabled) return c.redirect(withMsg('/me/security', 'err', '两步验证已经开启了'))
+    if (!/^\d{6}$/.test(code) || !(await verifyTotp(fresh.totp_secret, code, 1))) {
+      return c.redirect(withMsg('/me/security', 'err', '验证码不正确，请确认手机时间准确后重试'))
+    }
+    const { plain, hashedJson } = await generateRecoveryCodes()
+    await db.prepare('UPDATE users SET totp_enabled = 1, totp_recovery = ? WHERE id = ?').bind(hashedJson, user.id).run()
+    await audit(db, user, '2fa_enable', `user:${user.id}`, '', clientIp(c))
+    return renderSecurityPage(c, user, { ok: '两步验证已开启，请立即保存下面的恢复码', recoveryCodes: plain })
+  })
+
+  app.post('/me/security/2fa/disable', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me/security')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const password = str(form.password)
+    const code = str(form.code).trim()
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh) return c.redirect('/login')
+    if (!fresh.totp_enabled) return c.redirect(withMsg('/me/security', 'err', '两步验证尚未开启'))
+    if (!(await verifyPassword(password, fresh.password_hash))) return c.redirect(withMsg('/me/security', 'err', '密码不正确'))
+    const digits = code.replace(/\s+/g, '')
+    let okCode = !!(fresh.totp_secret && /^\d{6}$/.test(digits) && (await verifyTotp(fresh.totp_secret, digits, 1)))
+    if (!okCode && fresh.totp_recovery) okCode = (await consumeRecoveryCode(fresh.totp_recovery, code)) !== null
+    if (!okCode) return c.redirect(withMsg('/me/security', 'err', '验证码不正确'))
+    await db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery = NULL WHERE id = ?').bind(user.id).run()
+    await audit(db, user, '2fa_disable', `user:${user.id}`, '', clientIp(c))
+    return c.redirect(withMsg('/me/security', 'ok', '已关闭两步验证'))
+  })
+
+  app.post('/me/security/2fa/recovery', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me/security')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const code = str(form.code).replace(/\s+/g, '')
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh?.totp_enabled || !fresh.totp_secret) return c.redirect(withMsg('/me/security', 'err', '两步验证尚未开启'))
+    if (!/^\d{6}$/.test(code) || !(await verifyTotp(fresh.totp_secret, code, 1))) return c.redirect(withMsg('/me/security', 'err', '验证码不正确'))
+    const { plain, hashedJson } = await generateRecoveryCodes()
+    await db.prepare('UPDATE users SET totp_recovery = ? WHERE id = ?').bind(hashedJson, user.id).run()
+    await audit(db, user, '2fa_recovery_regenerate', `user:${user.id}`, '', clientIp(c))
+    return renderSecurityPage(c, user, { ok: '已生成新的恢复码，旧恢复码全部作废', recoveryCodes: plain })
   })
 }
 
@@ -1025,4 +2113,178 @@ function ProductCard({ product }: { product: Product }) {
 export function slugify(title: string, fallbackPrefix: string): string {
   const cleaned = slugClean(title)
   return cleaned || `${fallbackPrefix}-${Date.now().toString(36)}`
+}
+
+/* ---------- Helpers shared by public routes ---------- */
+
+function waitCtx(c: Context<AppEnv>): { waitUntil?: (p: Promise<unknown>) => void } | undefined {
+  try {
+    const x = c.executionCtx
+    return x ? { waitUntil: (p: Promise<unknown>) => x.waitUntil(p) } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function pointTypeLabel(type: string): string {
+  switch (type) {
+    case 'redeem_code':
+      return '兑换码'
+    case 'purchase':
+      return '兑换商品'
+    case 'admin_adjust':
+      return '管理员调整'
+    case 'checkin':
+      return '每日签到'
+    case 'invite':
+      return '邀请奖励'
+    case 'refund':
+      return '订单退款'
+    default:
+      return type
+  }
+}
+
+async function newInviteCode(db: AppEnv['Bindings']['DB']): Promise<string> {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+  for (let i = 0; i < 8; i++) {
+    const code = randomString(alphabet, 8)
+    const row = await db.prepare('SELECT id FROM users WHERE invite_code = ?').bind(code).first()
+    if (!row) return code
+  }
+  return randomString(alphabet, 12)
+}
+
+async function renderSecurityPage(
+  c: Context<AppEnv>,
+  user: User,
+  opts: { ok?: string; err?: string; recoveryCodes?: string[] } = {},
+) {
+  const db = c.env.DB
+  const settings = await getSettings(db)
+  const fresh = (await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()) || user
+  const enabled = !!fresh.totp_enabled
+  let secret = fresh.totp_secret || ''
+  if (!enabled && !secret) {
+    secret = generateTotpSecret()
+    await db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').bind(secret, user.id).run()
+  }
+  let recoveryLeft = 0
+  if (enabled && fresh.totp_recovery) {
+    try {
+      recoveryLeft = (JSON.parse(fresh.totp_recovery) as unknown[]).length
+    } catch {
+      recoveryLeft = 0
+    }
+  }
+  const sessions =
+    (await db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?').bind(user.id, nowIso()).first<{ n: number }>())?.n ?? 0
+  const uri = !enabled && secret ? otpauthUri(secret, fresh.email, settings.site_name || '逆行者AI') : ''
+  const formattedSecret = secret.replace(/(.{4})/g, '$1 ').trim()
+  return c.html(
+    <Layout nonce={c.get('nonce')} title="账号安全" settings={settings} user={fresh} active="me" ok={opts.ok} err={opts.err}>
+      <a class="back" href="/me">
+        ← 返回个人中心
+      </a>
+      <div class="page-head">
+        <h1>账号安全</h1>
+        <p class="muted">管理两步验证与登录设备。</p>
+      </div>
+
+      {opts.recoveryCodes && opts.recoveryCodes.length > 0 ? (
+        <section class="section card recovery-box">
+          <h2>请立即保存你的恢复码</h2>
+          <p class="muted small">以下恢复码只显示这一次，每个只能使用一次。手机丢失或验证器不可用时，可用恢复码登录或关闭两步验证。</p>
+          <ul class="recovery-codes">
+            {opts.recoveryCodes.map((rc) => (
+              <li>
+                <code>{rc}</code>
+              </li>
+            ))}
+          </ul>
+          <button type="button" class="btn btn-sm ghost copy-btn" data-copy={opts.recoveryCodes.join('\n')}>
+            复制全部恢复码
+          </button>
+        </section>
+      ) : null}
+
+      <section class="section card">
+        <h2>两步验证（TOTP）</h2>
+        <p class="muted small">
+          状态：<strong>{enabled ? '已开启' : '未开启'}</strong>
+          {enabled ? ` · 剩余恢复码 ${recoveryLeft} 个` : ''}
+        </p>
+        {enabled ? (
+          <>
+            <form method="post" action="/me/security/2fa/recovery" class="form">
+              <label>
+                输入当前的 6 位动态验证码以生成新的恢复码
+                <input type="text" name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength={6} spellcheck={false} />
+              </label>
+              <button class="btn" type="submit">
+                重新生成恢复码
+              </button>
+            </form>
+            <hr class="sep" />
+            <form method="post" action="/me/security/2fa/disable" class="form">
+              <h3>关闭两步验证</h3>
+              <label>
+                登录密码
+                <input type="password" name="password" required autocomplete="current-password" />
+              </label>
+              <label>
+                当前动态验证码（或一个恢复码）
+                <input type="text" name="code" required autocomplete="one-time-code" spellcheck={false} />
+              </label>
+              <button class="btn ghost danger" type="submit">
+                关闭两步验证
+              </button>
+            </form>
+          </>
+        ) : (
+          <>
+            <ol class="steps">
+              <li>在手机安装任意 TOTP 身份验证器（如 Google Authenticator、Microsoft Authenticator、1Password 等）。</li>
+              <li>
+                手动添加账号：账号填 <strong>{fresh.email}</strong>，密钥填下面这串，类型选「基于时间」。
+              </li>
+              <li>输入验证器显示的 6 位验证码完成开启。</li>
+            </ol>
+            <p>
+              密钥：<code class="totp-secret">{formattedSecret}</code>{' '}
+              <button type="button" class="btn btn-sm ghost copy-btn" data-copy={secret}>
+                复制密钥
+              </button>
+            </p>
+            {uri ? (
+              <p class="muted small">
+                支持链接的验证器可直接打开：<a href={uri}>otpauth:// 链接</a>
+              </p>
+            ) : null}
+            <form method="post" action="/me/security/2fa/enable" class="form">
+              <label>
+                6 位验证码
+                <input type="text" name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength={6} placeholder="000000" spellcheck={false} />
+              </label>
+              <button class="btn" type="submit">
+                验证并开启两步验证
+              </button>
+            </form>
+          </>
+        )}
+      </section>
+
+      <section class="section card">
+        <h2>登录设备</h2>
+        <p class="muted small">
+          当前有 <strong>{sessions}</strong> 个有效登录会话（含本设备）。
+        </p>
+        <form method="post" action="/me/logout-all" class="inline-form">
+          <button class="btn ghost" type="submit">
+            退出所有设备
+          </button>
+        </form>
+      </section>
+    </Layout>,
+  )
 }

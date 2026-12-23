@@ -7,6 +7,7 @@ import {
   nowIso,
   parseTags,
   plainText,
+  randomString,
   sha256Hex,
   slugClean,
   str,
@@ -14,6 +15,7 @@ import {
   truncate,
 } from '../lib/core'
 import { recomputeCardStock } from '../lib/shop'
+import { bumpCacheVersion, parseDatetimeLocal } from '../lib/ops'
 
 type Json = Record<string, any>
 
@@ -57,7 +59,8 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         tags: { type: 'array', items: { type: 'string' }, description: '标签数组或逗号分隔字符串' },
         category: { type: 'string', description: '文章分类名称或 slug；分类不存在会自动创建' },
         cover: { type: 'string', description: '封面图 URL' },
-        status: { type: 'string', enum: ['published', 'draft'], description: '默认 published' },
+        status: { type: 'string', enum: ['published', 'draft', 'scheduled'], description: '默认 published；scheduled 需配合 publish_at' },
+        publish_at: { type: 'string', description: '定时发布时间（ISO 8601 或 YYYY-MM-DD HH:mm，按北京时间），status=scheduled 时必填' },
       },
     },
   },
@@ -76,7 +79,8 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         tags: { type: 'array', items: { type: 'string' } },
         category: { type: 'string', description: '文章分类名称或 slug；传空字符串表示改为未分类' },
         cover: { type: 'string' },
-        status: { type: 'string', enum: ['published', 'draft'] },
+        status: { type: 'string', enum: ['published', 'draft', 'scheduled'] },
+        publish_at: { type: 'string', description: '定时发布时间（ISO 8601 或 YYYY-MM-DD HH:mm，按北京时间）；传空字符串清除' },
       },
     },
   },
@@ -138,6 +142,8 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         status: { type: 'string', enum: ['active', 'hidden'], description: '默认 active' },
         sort: { type: 'integer', description: '排序，越大越靠前' },
         slug: { type: 'string' },
+        category: { type: 'string', description: '商品分类（可选，如 AI 工具 / 教程 / 会员 / 素材）' },
+        limit_per_user: { type: 'integer', description: '每人限兑数量，0 表示不限' },
       },
     },
   },
@@ -160,6 +166,8 @@ const TOOLS: Array<{ name: string; description: string; inputSchema: Json }> = [
         status: { type: 'string', enum: ['active', 'hidden'] },
         sort: { type: 'integer' },
         slug: { type: 'string' },
+        category: { type: 'string', description: '商品分类，传空字符串表示清除' },
+        limit_per_user: { type: 'integer', description: '每人限兑数量，0 表示不限' },
       },
     },
   },
@@ -243,18 +251,30 @@ async function resolveCategory(db: D1Database, input: unknown): Promise<number |
   return created?.id ?? null
 }
 
-async function authenticate(c: Context<AppEnv>): Promise<boolean> {
+interface McpAuth {
+  keyId: number | null
+  scope: 'read' | 'write'
+}
+
+async function authenticate(c: Context<AppEnv>): Promise<McpAuth | null> {
   const header = c.req.header('authorization') || ''
   const match = header.match(/^Bearer\s+(.+)$/i)
-  if (!match) return false
+  if (!match) return null
   const token = match[1].trim()
-  if (!token) return false
-  if (c.env.MCP_API_KEY && token === c.env.MCP_API_KEY) return true
+  if (!token) return null
+  if (c.env.MCP_API_KEY && token === c.env.MCP_API_KEY) return { keyId: null, scope: 'write' }
   const hash = await sha256Hex(token)
-  const row = await c.env.DB.prepare('SELECT id, revoked_at FROM api_keys WHERE key_hash = ?').bind(hash).first<{ id: number; revoked_at: string | null }>()
-  if (!row || row.revoked_at) return false
+  const row = await c.env.DB.prepare('SELECT id, revoked_at, scope FROM api_keys WHERE key_hash = ?')
+    .bind(hash)
+    .first<{ id: number; revoked_at: string | null; scope?: string | null }>()
+  if (!row || row.revoked_at) return null
   await c.env.DB.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').bind(nowIso(), row.id).run()
-  return true
+  return { keyId: row.id, scope: row.scope === 'read' ? 'read' : 'write' }
+}
+
+const READ_ONLY_PREFIXES = ['list_', 'get_']
+function isWriteTool(name: string): boolean {
+  return !READ_ONLY_PREFIXES.some((p) => name.startsWith(p))
 }
 
 async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: boolean; result: unknown }> {
@@ -348,19 +368,29 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const title = str(args.title).trim()
       const content = str(args.content)
       if (!title || !content) return { ok: false, result: 'title 和 content 必填' }
-      const status = args.status === 'draft' ? 'draft' : 'published'
+      const statusRaw = args.status === 'draft' ? 'draft' : args.status === 'scheduled' ? 'scheduled' : 'published'
+      const now = nowIso()
+      let status = statusRaw
+      let publishAt: string | null = null
+      if (statusRaw === 'scheduled') {
+        const parsed = parseDatetimeLocal(str(args.publish_at).trim())
+        if (!parsed) return { ok: false, result: 'status=scheduled 时必须提供合法的 publish_at' }
+        if (parsed <= now) status = 'published'
+        else publishAt = parsed
+      }
       const slug = await uniqueSlug(db, 'posts', str(args.slug).trim() || slugClean(title) || genSlug('post'))
       const excerpt = str(args.excerpt).trim() || truncate(plainText(content), 120)
       const categoryId = args.category !== undefined ? await resolveCategory(db, args.category) : null
-      const now = nowIso()
+      const previewToken = randomString('abcdefghijklmnopqrstuvwxyz0123456789', 24)
       const created = await db
         .prepare(
-          `INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, category_id, published_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, status, category_id`,
+          `INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, category_id, published_at, publish_at, preview_token, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, status, category_id, publish_at, preview_token`,
         )
-        .bind(slug, title, excerpt, content, str(args.cover).trim(), tagsToString(args.tags), status, categoryId, status === 'published' ? now : null, now, now)
+        .bind(slug, title, excerpt, content, str(args.cover).trim(), tagsToString(args.tags), status, categoryId, status === 'published' ? now : null, publishAt, previewToken, now, now)
         .first()
-      return { ok: true, result: { ...created, url: `/blog/${slug}` } }
+      await bumpCacheVersion(db)
+      return { ok: true, result: { ...(created as Record<string, unknown>), url: `/blog/${slug}` } }
     }
 
     case 'update_post': {
@@ -372,24 +402,52 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const content = args.content !== undefined ? str(args.content) : existing.content
       const slugInput = args.slug !== undefined ? str(args.slug).trim() : existing.slug
       const slug = slugInput === existing.slug ? existing.slug : await uniqueSlug(db, 'posts', slugInput || existing.slug, id)
-      let status = args.status !== undefined ? (args.status === 'draft' ? 'draft' : 'published') : existing.status
       const now = nowIso()
+      let status = args.status !== undefined ? (args.status === 'draft' ? 'draft' : args.status === 'scheduled' ? 'scheduled' : 'published') : existing.status
+      let publishAt: string | null = existing.publish_at ?? null
+      if (args.publish_at !== undefined) {
+        const rawAt = str(args.publish_at).trim()
+        publishAt = rawAt ? parseDatetimeLocal(rawAt) : null
+        if (rawAt && !publishAt) return { ok: false, result: 'publish_at 格式不正确（ISO 8601 或 YYYY-MM-DD HH:mm）' }
+      }
+      if (status === 'scheduled') {
+        if (!publishAt) return { ok: false, result: 'status=scheduled 时必须提供 publish_at' }
+        if (publishAt <= now) { status = 'published'; publishAt = null }
+      } else if (args.status !== undefined) {
+        publishAt = null
+      }
       const publishedAt = status === 'published' ? existing.published_at || now : existing.published_at
       const excerpt = args.excerpt !== undefined ? str(args.excerpt).trim() : existing.excerpt
       const tags = args.tags !== undefined ? tagsToString(args.tags) : existing.tags
       const cover = args.cover !== undefined ? str(args.cover).trim() : existing.cover
       const categoryId = args.category !== undefined ? await resolveCategory(db, args.category) : existing.category_id
+      const previewToken = existing.preview_token || randomString('abcdefghijklmnopqrstuvwxyz0123456789', 24)
+      const contentChanged = content !== existing.content || title !== existing.title || excerpt !== existing.excerpt || tags !== existing.tags || cover !== existing.cover
+      if (contentChanged) {
+        await db
+          .prepare('INSERT INTO post_revisions (post_id, title, excerpt, content, tags, cover, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)')
+          .bind(id, existing.title, existing.excerpt, existing.content, existing.tags, existing.cover, now)
+          .run()
+        await db.prepare('DELETE FROM post_revisions WHERE post_id = ? AND id NOT IN (SELECT id FROM post_revisions WHERE post_id = ? ORDER BY id DESC LIMIT 20)').bind(id, id).run()
+      }
       await db
-        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, category_id = ?, published_at = ?, updated_at = ? WHERE id = ?')
-        .bind(title, slug, excerpt, content, cover, tags, status, categoryId, publishedAt, now, id)
+        .prepare('UPDATE posts SET title = ?, slug = ?, excerpt = ?, content = ?, cover = ?, tags = ?, status = ?, category_id = ?, published_at = ?, publish_at = ?, preview_token = ?, updated_at = ? WHERE id = ?')
+        .bind(title, slug, excerpt, content, cover, tags, status, categoryId, publishedAt, publishAt, previewToken, now, id)
         .run()
-      return { ok: true, result: { id, slug, title, status, category_id: categoryId, url: `/blog/${slug}` } }
+      await bumpCacheVersion(db)
+      return { ok: true, result: { id, slug, title, status, category_id: categoryId, publish_at: publishAt, url: `/blog/${slug}` } }
     }
 
     case 'delete_post': {
       const id = toInt(args.id)
       const res = await db.prepare('DELETE FROM posts WHERE id = ?').bind(id).run()
       if ((res.meta.changes ?? 0) !== 1) return { ok: false, result: '文章不存在' }
+      await db.batch([
+        db.prepare('DELETE FROM post_revisions WHERE post_id = ?').bind(id),
+        db.prepare('DELETE FROM comments WHERE post_id = ?').bind(id),
+        db.prepare('DELETE FROM post_views WHERE post_id = ?').bind(id),
+      ])
+      await bumpCacheVersion(db)
       return { ok: true, result: { deleted: id } }
     }
 
@@ -420,14 +478,17 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const slug = await uniqueSlug(db, 'products', str(args.slug).trim() || slugClean(title) || genSlug('product'))
       const now = nowIso()
       const stock = deliveryType === 'text' ? (args.stock !== undefined ? toInt(args.stock, -1) : -1) : 0
+      const category = str(args.category).trim().slice(0, 40)
+      const limitPerUser = Math.max(0, toInt(args.limit_per_user, 0))
       const created = await db
         .prepare(
-          `INSERT INTO products (slug, title, summary, description, cover, price_points, stock, delivery_type, delivery_text, status, sort, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, price_points, status`,
+          `INSERT INTO products (slug, title, summary, description, cover, price_points, stock, delivery_type, delivery_text, status, sort, category, limit_per_user, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, slug, title, price_points, status, category, limit_per_user`,
         )
-        .bind(slug, title, str(args.summary).trim(), str(args.description), str(args.cover).trim(), price, stock, deliveryType, str(args.delivery_text), status, toInt(args.sort, 0), now, now)
+        .bind(slug, title, str(args.summary).trim(), str(args.description), str(args.cover).trim(), price, stock, deliveryType, str(args.delivery_text), status, toInt(args.sort, 0), category, limitPerUser, now, now)
         .first()
-      return { ok: true, result: { ...created, url: `/shop/${slug}` } }
+      await bumpCacheVersion(db)
+      return { ok: true, result: { ...(created as Record<string, unknown>), url: `/shop/${slug}` } }
     }
 
     case 'update_product': {
@@ -442,9 +503,11 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
       const slugInput = args.slug !== undefined ? str(args.slug).trim() : existing.slug
       const slug = slugInput === existing.slug ? existing.slug : await uniqueSlug(db, 'products', slugInput || existing.slug, id)
       const stock = args.stock !== undefined ? toInt(args.stock, -1) : existing.stock
+      const category = args.category !== undefined ? str(args.category).trim().slice(0, 40) : existing.category || ''
+      const limitPerUser = args.limit_per_user !== undefined ? Math.max(0, toInt(args.limit_per_user, 0)) : existing.limit_per_user || 0
       const now = nowIso()
       await db
-        .prepare('UPDATE products SET title = ?, slug = ?, summary = ?, description = ?, cover = ?, price_points = ?, delivery_type = ?, delivery_text = ?, stock = ?, status = ?, sort = ?, updated_at = ? WHERE id = ?')
+        .prepare('UPDATE products SET title = ?, slug = ?, summary = ?, description = ?, cover = ?, price_points = ?, delivery_type = ?, delivery_text = ?, stock = ?, status = ?, sort = ?, category = ?, limit_per_user = ?, updated_at = ? WHERE id = ?')
         .bind(
           title,
           slug,
@@ -457,12 +520,15 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
           stock,
           status,
           args.sort !== undefined ? toInt(args.sort, 0) : existing.sort,
+          category,
+          limitPerUser,
           now,
           id,
         )
         .run()
       if (deliveryType === 'card') await recomputeCardStock(db, id)
-      return { ok: true, result: { id, slug, title, price_points: price, status, url: `/shop/${slug}` } }
+      await bumpCacheVersion(db)
+      return { ok: true, result: { id, slug, title, price_points: price, status, category, limit_per_user: limitPerUser, url: `/shop/${slug}` } }
     }
 
     case 'add_product_cards': {
@@ -488,6 +554,7 @@ async function runTool(db: D1Database, name: string, args: Json): Promise<{ ok: 
         )
       }
       await recomputeCardStock(db, productId)
+      await bumpCacheVersion(db)
       const after = await db.prepare('SELECT stock FROM products WHERE id = ?').bind(productId).first<{ stock: number }>()
       return { ok: true, result: { product_id: productId, product: product.title, added: fresh.length, skipped_duplicates: lines.length - fresh.length, available_stock: after?.stock ?? 0 } }
     }
@@ -569,7 +636,8 @@ export function registerMcp(app: Hono<AppEnv>): void {
   })
 
   app.post('/mcp', async (c) => {
-    if (!(await authenticate(c))) {
+    const auth = await authenticate(c)
+    if (!auth) {
       return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized: missing or invalid Bearer API key' } }), {
         status: 401,
         headers: { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer' },
@@ -607,13 +675,33 @@ export function registerMcp(app: Hono<AppEnv>): void {
       const args: Json = params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
       const tool = TOOLS.find((t) => t.name === toolName)
       if (!tool) return fail(-32602, `Unknown tool: ${toolName}`)
+      const startedAt = Date.now()
+      const logCall = async (ok: boolean) => {
+        if (auth.keyId == null) return
+        try {
+          await c.env.DB.prepare('INSERT INTO api_key_logs (key_id, tool, ok, duration_ms, created_at) VALUES (?, ?, ?, ?, ?)')
+            .bind(auth.keyId, toolName, ok ? 1 : 0, Math.max(0, Date.now() - startedAt), nowIso())
+            .run()
+        } catch {
+          // 日志写入失败不影响主流程
+        }
+      }
+      if (auth.scope === 'read' && isWriteTool(toolName)) {
+        await logCall(false)
+        return reply({
+          content: [{ type: 'text', text: `只读密钥（scope=read）不能调用写操作：${toolName}` }],
+          isError: true,
+        })
+      }
       try {
         const out = await runTool(c.env.DB, toolName, args)
+        await logCall(out.ok)
         return reply({
           content: [{ type: 'text', text: typeof out.result === 'string' ? out.result : JSON.stringify(out.result, null, 2) }],
           ...(out.ok ? {} : { isError: true }),
         })
       } catch (e) {
+        await logCall(false)
         return reply({
           content: [{ type: 'text', text: `工具执行失败：${e instanceof Error ? e.message : String(e)}` }],
           isError: true,

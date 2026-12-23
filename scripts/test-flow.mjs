@@ -1,6 +1,7 @@
 // End-to-end flow test against the Node preview server (same Worker source).
 // Run: node scripts/test-flow.mjs
 import { readFileSync } from 'node:fs'
+import { createHmac } from 'node:crypto'
 import { startServer } from './node-server.mjs'
 
 const results = []
@@ -10,11 +11,12 @@ function check(cond, msg) {
 }
 
 function client(base) {
-  let cookie = ''
+  const jar = new Map()
   return {
-    get cookie() { return cookie },
+    get cookie() { return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
     async req(path, { method = 'GET', form, json, body: rawBody, headers = {}, bearer } = {}) {
       const h = { ...headers }
+      const cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
       if (cookie) h.cookie = cookie
       if (bearer) h.authorization = `Bearer ${bearer}`
       let body
@@ -31,12 +33,45 @@ function client(base) {
       const setCookies = res.headers.getSetCookie ? res.headers.getSetCookie() : []
       for (const sc of setCookies) {
         const first = sc.split(';')[0]
-        if (first.startsWith('nxz_sid=')) cookie = first.endsWith('=') ? '' : first
+        const eq = first.indexOf('=')
+        const name = first.slice(0, eq)
+        const val = first.slice(eq + 1)
+        if (!val || /max-age=0/i.test(sc)) jar.delete(name)
+        else jar.set(name, val)
       }
       const text = await res.text()
       return { status: res.status, location: res.headers.get('location') || '', text, headers: res.headers }
     },
   }
+}
+
+function base32Decode(str) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  let bits = 0
+  let value = 0
+  const out = []
+  for (const ch of String(str).toUpperCase().replace(/[^A-Z2-7]/g, '')) {
+    const idx = alphabet.indexOf(ch)
+    if (idx < 0) continue
+    value = (value << 5) | idx
+    bits += 5
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff)
+      bits -= 8
+    }
+  }
+  return Buffer.from(out)
+}
+
+function makeTotp(secret) {
+  const counter = Math.floor(Date.now() / 1000 / 30)
+  const buf = Buffer.alloc(8)
+  buf.writeUInt32BE(Math.floor(counter / 0x100000000), 0)
+  buf.writeUInt32BE(counter >>> 0, 4)
+  const hmac = createHmac('sha1', base32Decode(secret)).update(buf).digest()
+  const offset = hmac[hmac.length - 1] & 0x0f
+  const bin = ((hmac[offset] & 0x7f) << 24) | (hmac[offset + 1] << 16) | (hmac[offset + 2] << 8) | hmac[offset + 3]
+  return String(bin % 1000000).padStart(6, '0')
 }
 
 const s = await startServer({ port: 0, dbFile: ':memory:' })
@@ -408,6 +443,359 @@ try {
   check(!out.result.isError && out.result.content[0].text.includes('分类测试文章') && !out.result.content[0].text.includes('MCP 分类文章'), 'MCP list_posts 按分类筛选')
   out = await callTool2(26, 'get_post', { id: mcpCatPost.id })
   check(!out.result.isError && JSON.parse(out.result.content[0].text).category_name === 'MCP 自动新分类', 'MCP get_post 返回分类信息')
+
+  // ===== 12i. 公开页面 / SEO / 阅读体验 =====
+  r = await anon.req('/about')
+  check(r.status === 200 && r.text.includes('关于本站') && r.text.includes('static-page'), '关于页可访问并渲染静态页容器')
+  r = await anon.req('/shipping')
+  check(r.status === 200 && r.text.includes('发货与兑换说明'), '发货说明页可访问')
+  r = await anon.req('/privacy')
+  check(r.status === 200 && r.text.includes('隐私政策'), '隐私政策页可访问')
+  r = await anon.req('/terms')
+  check(r.status === 200 && r.text.includes('服务条款'), '服务条款页可访问')
+  r = await anon.req('/robots.txt')
+  check(r.status === 200 && r.text.includes('Sitemap:') && r.text.includes('Disallow: /admin') && r.text.includes('Disallow: /mcp'), 'robots.txt 输出 Sitemap 与禁止路径')
+  r = await anon.req('/tags')
+  check(r.status === 200 && r.text.includes('tag-chip') && r.text.includes('#AI'), '全部标签页展示标签云')
+  r = await anon.req('/tag/AI')
+  check(r.status === 200 && r.text.includes('AI 实战：第一篇测试文章'), '独立标签页可访问')
+  r = await anon.req('/category/ai-practice')
+  check(r.status === 200 && r.text.includes('分类测试文章') && !r.text.includes('草稿文章'), '独立分类页可访问')
+  r = await anon.req('/sitemap.xml')
+  check(r.text.includes('/category/ai-practice') && r.text.includes('/tag/') && r.text.includes('/about'), 'sitemap.xml 包含分类、标签与静态页')
+
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '带目录与代码的文章', content: '## 第一节\n\n正文一\n\n## 第二节\n\n```js\nconst answer = 42 // 注释\n```\n\n## 第三节\n\n正文三', tags: 'AI, 代码', status: 'published', slug: 'toc-post' } })
+  const tocPost = db.prepare("SELECT * FROM posts WHERE slug='toc-post'").get()
+  check(!!tocPost && tocPost.status === 'published', '创建带目录与代码块的文章')
+  r = await anon.req('/blog/toc-post')
+  check(r.status === 200 && r.text.includes('application/ld+json') && r.text.includes('"@type":"Article"') && r.text.includes('BreadcrumbList'), '文章页输出 JSON-LD 结构化数据')
+  check(r.text.includes('class="toc"') && r.text.includes('toc-l2') && r.text.includes('本文目录'), '文章含多个二级标题时渲染目录')
+  check(r.text.includes('class="codeblock"') && r.text.includes('codeblock-copy') && r.text.includes('data-copy-code="1"') && r.text.includes('tok-k') && r.text.includes('tok-n') && r.text.includes('tok-c'), 'Markdown 代码块渲染语言条、复制按钮与高亮 token')
+  const viewsBefore = db.prepare('SELECT views FROM posts WHERE id=?').get(tocPost.id).views
+  await anon.req('/blog/toc-post')
+  const viewsAfter = db.prepare('SELECT views FROM posts WHERE id=?').get(tocPost.id).views
+  check(viewsBefore >= 1 && viewsAfter === viewsBefore, '同一访客同日重复访问不重复计阅读量')
+
+  // 博客分页
+  for (let i = 0; i < 7; i++) await admin.req('/admin/posts/save', { method: 'POST', form: { title: `分页测试文章 ${i + 1}`, content: `分页正文 ${i + 1}`, status: 'published', tags: '分页' } })
+  r = await anon.req('/blog')
+  check(r.status === 200 && r.text.includes('pager-nums') && r.text.includes('第 1 /'), '文章超过 9 篇时显示页码分页')
+  r = await anon.req('/blog?page=2')
+  check(r.status === 200 && r.text.includes('第 2 / 2 页') && r.text.includes('btn btn-sm current'), '博客第 2 页可访问并高亮当前页')
+
+  // ===== 12j. 草稿预览 / 版本历史 / 定时发布 =====
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '待预览的草稿', content: '预览正文 **机密**', status: 'draft', slug: 'preview-draft' } })
+  const previewPost = db.prepare("SELECT * FROM posts WHERE slug='preview-draft'").get()
+  check(previewPost.status === 'draft' && !!previewPost.preview_token && previewPost.preview_token.length >= 16, '新建草稿自动生成预览 token')
+  r = await anon.req('/blog/preview-draft')
+  check(r.status === 404, '草稿无 token 访问返回 404')
+  r = await anon.req('/blog/preview-draft?preview=wrong-token')
+  check(r.status === 404, '草稿错误预览 token 返回 404')
+  r = await anon.req('/blog/preview-draft?preview=' + previewPost.preview_token)
+  check(r.status === 200 && r.text.includes('preview-banner') && r.text.includes('noindex') && r.text.includes('预览正文'), '草稿带正确 token 可预览且带横幅与 noindex')
+  r = await admin.req(`/admin/posts/${previewPost.id}/edit`)
+  check(r.status === 200 && r.text.includes('preview=' + previewPost.preview_token) && r.text.includes('版本历史'), '编辑页展示预览链接与版本历史入口')
+
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { id: String(firstPost.id), title: 'AI 实战：第一篇测试文章', slug: 'first-post', content: '第一版正文', tags: 'AI', status: 'published' } })
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { id: String(firstPost.id), title: 'AI 实战：第一篇测试文章', slug: 'first-post', content: '第二版正文', tags: 'AI', status: 'published' } })
+  const revs = db.prepare('SELECT * FROM post_revisions WHERE post_id=? ORDER BY id DESC').all(firstPost.id)
+  check(revs.length >= 2 && revs[0].content === '第一版正文', '编辑文章时把旧内容写入版本历史')
+  r = await admin.req(`/admin/posts/${firstPost.id}/revisions`)
+  check(r.status === 200 && r.text.includes('第一版正文') && r.text.includes('恢复此版本'), '版本历史页可查看并可恢复')
+  r = await admin.req(`/admin/posts/${firstPost.id}/revisions/${revs[0].id}/restore`, { method: 'POST' })
+  check(r.status === 302 && db.prepare('SELECT content FROM posts WHERE id=?').get(firstPost.id).content === '第一版正文', '恢复历史版本会覆盖当前内容')
+
+  const pad2 = (n) => String(n).padStart(2, '0')
+  const bjFuture = new Date(Date.now() + 2 * 3600 * 1000 + 8 * 3600 * 1000)
+  const futureLocal = `${bjFuture.getUTCFullYear()}-${pad2(bjFuture.getUTCMonth() + 1)}-${pad2(bjFuture.getUTCDate())}T${pad2(bjFuture.getUTCHours())}:${pad2(bjFuture.getUTCMinutes())}`
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '定时发布文章', content: '定时正文', status: 'scheduled', publish_at: futureLocal, slug: 'sched-post' } })
+  const schedPost = db.prepare("SELECT * FROM posts WHERE slug='sched-post'").get()
+  check(r.status === 302 && schedPost.status === 'scheduled' && !!schedPost.publish_at, '后台可创建定时发布文章（北京时间转 ISO）')
+  r = await anon.req('/blog/sched-post')
+  check(r.status === 404, '定时发布文章到期前前台不可见')
+  r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '缺时间的定时文章', content: 'x', status: 'scheduled' } })
+  check(r.status === 302 && r.location.includes('err=') && !db.prepare("SELECT id FROM posts WHERE title='缺时间的定时文章'").get(), '定时发布缺少时间时报错且不落库')
+  r = await admin.req('/admin/posts?status=scheduled')
+  check(r.status === 200 && r.text.includes('定时发布文章'), '后台文章管理可按定时状态筛选')
+  db.prepare('UPDATE posts SET publish_at = ? WHERE id = ?').run(new Date(Date.now() - 60000).toISOString(), schedPost.id)
+  await s.worker.scheduled({ cron: '0 * * * *' }, s.env, { waitUntil() {} })
+  check(db.prepare('SELECT status FROM posts WHERE id=?').get(schedPost.id).status === 'published', 'Cron 维护任务把到期文章提升为已发布')
+  r = await anon.req('/blog/sched-post')
+  check(r.status === 200 && r.text.includes('定时正文'), '定时文章到期后前台可见')
+
+  // ===== 12k. 评论：先审后发 / 蜂蜜罐 / 审核 / 批量 =====
+  r = await anon.req('/blog/first-post')
+  check(r.text.includes('comment-form') && r.text.includes('hp-field'), '文章页展示评论表单与蜂蜜罐隐藏字段')
+  r = await anon.req('/blog/first-post/comments', { method: 'POST', form: { name: '路人甲', email: 'reader@test.com', content: '写得不错，收藏了！', website: '' } })
+  check(r.status === 302 && r.location.includes('ok='), '提交评论成功并提示待审核')
+  const cmRow = db.prepare("SELECT * FROM comments WHERE author_name='路人甲'").get()
+  check(!!cmRow && cmRow.status === 'pending', '新评论默认待审核（pending）')
+  r = await anon.req('/blog/first-post')
+  check(!r.text.includes('写得不错，收藏了！'), '待审核评论不在前台展示')
+  r = await anon.req('/blog/first-post/comments', { method: 'POST', form: { name: '机器人', content: 'spam 评论内容', website: 'http://spam.example' } })
+  check(r.status === 302 && !db.prepare("SELECT id FROM comments WHERE author_name='机器人'").get(), '蜂蜜罐字段被填写时评论被静默丢弃')
+  r = await anon.req('/blog/first-post/comments', { method: 'POST', form: { name: '路人甲', content: 'a' } })
+  check(r.status === 302 && r.location.includes('err='), '评论内容过短被拒绝')
+  r = await admin.req('/admin/comments')
+  check(r.status === 200 && r.text.includes('评论管理') && r.text.includes('写得不错，收藏了！') && r.text.includes('待审核'), '后台评论审核页列出待审评论')
+  r = await admin.req(`/admin/comments/${cmRow.id}/approve`, { method: 'POST', form: { back: '/admin/comments' } })
+  check(r.status === 302 && db.prepare('SELECT status FROM comments WHERE id=?').get(cmRow.id).status === 'approved', '后台审核通过评论')
+  r = await anon.req('/blog/first-post')
+  check(r.text.includes('写得不错，收藏了！') && r.text.includes('comment-list'), '审核通过的评论在前台展示')
+  await user.req('/blog/first-post/comments', { method: 'POST', form: { content: '登录用户的第一条评论内容' } })
+  await user.req('/blog/first-post/comments', { method: 'POST', form: { content: '登录用户的第二条评论内容' } })
+  const bulkIds = db.prepare("SELECT id FROM comments WHERE content LIKE '登录用户的%'").all().map((x) => x.id)
+  check(bulkIds.length === 2, '登录用户评论自动使用账号昵称并入库两条')
+  r = await admin.req('/admin/comments/bulk', { method: 'POST', form: { ids: bulkIds.map(String), action: 'approve', back: '/admin/comments' } })
+  check(r.status === 302 && r.location.includes('ok=') && db.prepare("SELECT COUNT(*) n FROM comments WHERE content LIKE '登录用户的%' AND status='approved'").get().n === 2, '评论批量审核通过')
+  r = await admin.req('/admin/comments/bulk', { method: 'POST', form: { ids: bulkIds.map(String), action: 'delete', back: '/admin/comments' } })
+  check(r.status === 302 && db.prepare("SELECT COUNT(*) n FROM comments WHERE content LIKE '登录用户的%'").get().n === 0, '评论批量删除')
+
+  // ===== 12l. 优惠券 / 限购 / 商城筛选排序 =====
+  r = await admin.req('/admin/coupons/save', { method: 'POST', form: { code: 'test20', name: '测试立减券', discount_points: '20', product_id: '0', min_points: '50', max_uses: '0', expires_at: '', status: 'active' } })
+  check(r.status === 302 && r.location.includes('ok='), '后台创建优惠券成功（券码自动转大写）')
+  const coupon = db.prepare("SELECT * FROM coupons WHERE code='TEST20'").get()
+  check(!!coupon && coupon.discount_points === 20 && coupon.min_points === 50 && coupon.max_uses === 0 && coupon.status === 'active', '优惠券字段落库正确')
+  r = await admin.req('/admin/coupons/save', { method: 'POST', form: { code: 'TEST20', discount_points: '20' } })
+  check(r.status === 302 && r.location.includes('err='), '重复券码被拒绝')
+  r = await user.req(`/shop/${textProd.slug}?coupon=TEST20`)
+  check(r.status === 200 && r.text.includes('立减 20') && r.text.includes('实付 30'), '商品页预检优惠券并提示抵扣后实付')
+  db.prepare('UPDATE users SET points = 100 WHERE id=?').run(u.id)
+  r = await user.req(`/shop/${textProd.slug}/buy`, { method: 'POST', form: { coupon: 'test20' } })
+  check(r.status === 302 && r.location.includes('ok='), '使用优惠券兑换商品成功')
+  const couponOrder = db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC').get(u.id)
+  check(couponOrder.coupon_code === 'TEST20' && couponOrder.discount_points === 20 && couponOrder.points_cost === 30, '订单记录券码、抵扣与实付积分')
+  check(db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === 70, '抵扣后按实付积分扣款（100-30=70）')
+  check(db.prepare('SELECT used_count FROM coupons WHERE id=?').get(coupon.id).used_count === 1 && db.prepare('SELECT COUNT(*) n FROM coupon_redemptions WHERE coupon_id=?').get(coupon.id).n === 1, '优惠券使用次数与领取记录写入')
+  r = await user.req(`/shop/${textProd.slug}/buy`, { method: 'POST', form: { coupon: 'TEST20' } })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === 70, '同一用户重复使用同一张优惠券被拒绝')
+  r = await user.req(`/shop/${textProd.slug}/buy`, { method: 'POST', form: { coupon: 'NOPE-NO' } })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === 70, '不存在的优惠券被拒绝且不扣积分')
+  r = await admin.req('/admin/coupons')
+  check(r.status === 200 && r.text.includes('TEST20') && r.text.includes('立减') && r.text.includes('已用'), '后台优惠券列表展示券与使用情况')
+  r = await admin.req('/admin/coupons/export.csv')
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('text/csv') && r.text.includes('TEST20'), '优惠券 CSV 导出包含券码')
+  r = await admin.req(`/admin/coupons/${coupon.id}/toggle`, { method: 'POST', form: { status: 'disabled' } })
+  check(db.prepare('SELECT status FROM coupons WHERE id=?').get(coupon.id).status === 'disabled', '优惠券可停用')
+  await admin.req(`/admin/coupons/${coupon.id}/toggle`, { method: 'POST', form: { status: 'active' } })
+  check(db.prepare('SELECT status FROM coupons WHERE id=?').get(coupon.id).status === 'active', '优惠券可重新启用')
+
+  r = await admin.req('/admin/products/save', { method: 'POST', form: { title: '限购一次商品', summary: '每人只能兑一次', description: '限购测试', price_points: '10', delivery_type: 'text', delivery_text: '限购交付内容', stock: '5', status: 'active', category: 'AI 工具', limit_per_user: '1' } })
+  const limitedProd = db.prepare("SELECT * FROM products WHERE title='限购一次商品'").get()
+  check(r.status === 302 && limitedProd && limitedProd.category === 'AI 工具' && limitedProd.limit_per_user === 1, '商品保存分类与每人限兑数量')
+  db.prepare('UPDATE users SET points = 100 WHERE id=?').run(u.id)
+  r = await user.req(`/shop/${limitedProd.slug}/buy`, { method: 'POST' })
+  check(r.status === 302 && r.location.includes('ok='), '限购商品首次兑换成功')
+  r = await user.req(`/shop/${limitedProd.slug}/buy`, { method: 'POST' })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === 90, '超过每人限兑数量被拒绝且不扣积分')
+  r = await anon.req('/shop?cat=' + encodeURIComponent('AI 工具'))
+  check(r.status === 200 && r.text.includes('限购一次商品') && !r.text.includes('固定内容商品'), '商城按分类筛选生效')
+  r = await anon.req('/shop?sort=price_asc')
+  check(r.status === 200 && r.text.includes('sort-form') && r.text.includes('select-sm') && r.text.indexOf('限购一次商品') < r.text.indexOf('固定内容商品'), '商城按积分从低到高排序生效')
+
+  // ===== 12m. 签到 / 邀请 / 忘记密码 / 重置链接 / 2FA / 改密 / 退出所有设备 =====
+  const ptsBeforeCheckin = db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points
+  r = await user.req('/me')
+  check(r.status === 200 && r.text.includes('每日签到') && r.text.includes('邀请好友') && r.text.includes('连续签到'), '个人中心展示签到、邀请与连续签到信息')
+  const inviteCode = db.prepare('SELECT invite_code FROM users WHERE id=?').get(u.id).invite_code
+  check(!!inviteCode && /^[A-Z0-9]{8}$/.test(inviteCode), '个人中心访问后自动生成 8 位邀请码')
+  r = await user.req('/me/checkin', { method: 'POST' })
+  check(r.status === 302 && r.location.includes('ok='), '每日签到成功')
+  check(db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === ptsBeforeCheckin + 5, '签到奖励 5 积分到账')
+  check(db.prepare("SELECT * FROM point_logs WHERE user_id=? AND type='checkin'").get(u.id)?.delta === 5, '签到写入积分流水 type=checkin')
+  r = await user.req('/me/checkin', { method: 'POST' })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === ptsBeforeCheckin + 5, '同一天重复签到被拒绝')
+
+  const user2 = client(base)
+  r = await user2.req('/register', { method: 'POST', form: { email: 'invitee@test.com', password: 'password123', nickname: '受邀用户', ref: inviteCode } })
+  check(r.status === 302 && user2.cookie.includes('nxz_sid='), '带邀请码注册成功')
+  const u2 = db.prepare("SELECT * FROM users WHERE email='invitee@test.com'").get()
+  check(u2.points === 10 && u2.invited_by === u.id, '受邀人获得 10 积分并记录邀请人')
+  check(db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === ptsBeforeCheckin + 5 + 20, '邀请人获得 20 积分奖励')
+  check(db.prepare("SELECT COUNT(*) n FROM point_logs WHERE type='invite'").get().n >= 2, '邀请双方各写入 invite 积分流水')
+
+  r = await user2.req('/me/security')
+  check(r.status === 200 && r.text.includes('两步验证') && r.text.includes('totp-secret'), '账号安全页展示两步验证设置与密钥')
+  const secretMatch = r.text.match(/data-copy="([A-Z2-7]{16,})"/)
+  const totpSecret = secretMatch ? secretMatch[1] : ''
+  check(!!totpSecret && db.prepare('SELECT totp_secret FROM users WHERE id=?').get(u2.id).totp_secret === totpSecret, '安全页生成并保存 TOTP 密钥')
+  r = await user2.req('/me/security/2fa/enable', { method: 'POST', form: { code: '000000' } })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT totp_enabled FROM users WHERE id=?').get(u2.id).totp_enabled === 0, '错误的 TOTP 验证码不能开启两步验证')
+  r = await user2.req('/me/security/2fa/enable', { method: 'POST', form: { code: makeTotp(totpSecret) } })
+  const recoveryCodes = [...r.text.matchAll(/<li><code>([a-hj-km-np-z2-9]{5}-[a-hj-km-np-z2-9]{5})<\/code><\/li>/g)].map((x) => x[1])
+  check(r.status === 200 && r.text.includes('recovery-codes') && recoveryCodes.length === 8 && db.prepare('SELECT totp_enabled FROM users WHERE id=?').get(u2.id).totp_enabled === 1, '正确验证码开启两步验证并展示 8 个一次性恢复码')
+
+  const user2b = client(base)
+  r = await user2b.req('/login', { method: 'POST', form: { email: 'invitee@test.com', password: 'password123' } })
+  check(r.status === 302 && r.location.startsWith('/login/2fa') && !user2b.cookie.includes('nxz_sid='), '开启两步验证后登录进入 2FA 校验页而非直接登录')
+  r = await user2b.req('/login/2fa')
+  check(r.status === 200 && r.text.includes('两步验证') && r.text.includes('name="code"'), '2FA 校验页可访问')
+  r = await user2b.req('/login/2fa', { method: 'POST', form: { code: '000000' } })
+  check(r.status === 302 && r.location.includes('err=') && !user2b.cookie.includes('nxz_sid='), '错误验证码不能通过 2FA')
+  r = await user2b.req('/login/2fa', { method: 'POST', form: { code: recoveryCodes[0] } })
+  check(r.status === 302 && r.location === '/' && user2b.cookie.includes('nxz_sid='), '使用一次性恢复码完成 2FA 登录')
+  const recLeft = JSON.parse(db.prepare('SELECT totp_recovery FROM users WHERE id=?').get(u2.id).totp_recovery)
+  check(Array.isArray(recLeft) && recLeft.length === 7, '恢复码使用后从列表移除（剩 7 个）')
+
+  r = await user2.req('/me/logout-all', { method: 'POST' })
+  check(r.status === 302 && r.location.startsWith('/login') && !user2.cookie.includes('nxz_sid='), '退出所有设备后清除本机会话并跳转登录')
+  r = await user2.req('/me')
+  check(r.status === 302 && r.location.startsWith('/login'), '退出所有设备后原会话立即失效')
+  r = await user2b.req('/me')
+  check(r.status === 302 && r.location.startsWith('/login'), '退出所有设备会让其他设备上的会话一并失效')
+
+  const user2c = client(base)
+  r = await user2c.req('/login', { method: 'POST', form: { email: 'invitee@test.com', password: 'password123' } })
+  r = await user2c.req('/login/2fa', { method: 'POST', form: { code: makeTotp(totpSecret) } })
+  check(r.status === 302 && r.location === '/' && user2c.cookie.includes('nxz_sid='), '使用 6 位动态验证码完成 2FA 登录')
+  r = await user2c.req('/me/password', { method: 'POST', form: { current: 'wrong-old', password: 'newpassword123' } })
+  check(r.status === 302 && r.location.includes('err='), '当前密码不正确时不能改密')
+  r = await user2c.req('/me/password', { method: 'POST', form: { current: 'password123', password: 'newpassword123' } })
+  check(r.status === 302 && r.location.includes('ok='), '修改密码成功并换发当前会话')
+  r = await user2c.req('/me')
+  check(r.status === 200 && r.text.includes('账号安全'), '改密后当前设备仍保持登录')
+  r = await user2c.req('/me/security/2fa/disable', { method: 'POST', form: { password: 'newpassword123', code: '000000' } })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT totp_enabled FROM users WHERE id=?').get(u2.id).totp_enabled === 1, '关闭两步验证需要正确的密码与验证码')
+
+  r = await admin.req(`/admin/users/${u2.id}/reset-link`, { method: 'POST' })
+  check(r.status === 302 && r.location.startsWith('/admin/users?ok='), '管理员为用户生成一次性重置链接')
+  const resetToken = decodeURIComponent(r.location).match(/token=([A-Za-z0-9_-]+)/)?.[1] || ''
+  check(!!resetToken && !!db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset_link'").get(u2.id), '重置链接 token 已写入 auth_tokens')
+  r = await anon.req('/reset?token=' + encodeURIComponent(resetToken))
+  check(r.status === 200 && r.text.includes('新密码') && r.text.includes('name="confirm"'), '重置链接打开后可设置新密码')
+  r = await anon.req('/reset', { method: 'POST', form: { token: resetToken, password: 'resetpass123', confirm: 'different123' } })
+  check(r.status === 302 && r.location.includes('err='), '两次输入的新密码不一致时拒绝')
+  r = await anon.req('/reset', { method: 'POST', form: { token: resetToken, password: 'resetpass123', confirm: 'resetpass123' } })
+  check(r.status === 302 && r.location.startsWith('/login?ok='), '重置密码成功跳转登录')
+  r = await anon.req('/reset?token=' + encodeURIComponent(resetToken))
+  check(r.status === 200 && r.text.includes('无效或已过期'), '重置链接使用一次后失效')
+  r = await user2c.req('/me')
+  check(r.status === 302 && r.location.startsWith('/login'), '重置密码后旧会话全部失效')
+  const user2d = client(base)
+  r = await user2d.req('/login', { method: 'POST', form: { email: 'invitee@test.com', password: 'resetpass123' } })
+  check(r.status === 302 && r.location.startsWith('/login/2fa'), '重置后的新密码可登录（进入 2FA）')
+  r = await anon.req('/forgot', { method: 'POST', form: { email: 'user@test.com' } })
+  check(r.status === 302 && r.location.startsWith('/forgot?ok=') && !!db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset'").get(u.id), '忘记密码生成重置令牌且统一提示（未配置邮件时不返回链接）')
+  r = await anon.req('/forgot', { method: 'POST', form: { email: 'nobody@test.com' } })
+  check(r.status === 302 && r.location.startsWith('/forgot?ok='), '忘记密码对不存在的邮箱也返回统一提示（防枚举）')
+
+  // ===== 12n. 订单退款 / 导出 / 审计 / 运维 / 到货提醒 / 图片 alt =====
+  r = await admin.req('/admin/orders')
+  check(r.status === 200 && r.text.includes('order-filter') && r.text.includes(order.order_no) && r.text.includes('导出 CSV'), '后台订单页带筛选与导出入口')
+  r = await admin.req('/admin/orders?status=delivered&q=' + encodeURIComponent(order.order_no))
+  check(r.status === 200 && r.text.includes(order.order_no) && r.text.includes('已发货'), '订单按状态与关键词筛选命中')
+  r = await admin.req('/admin/orders/export.csv')
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('text/csv') && r.text.includes('订单号,下单时间') && r.text.includes(order.order_no), '订单 CSV 导出包含表头与订单号')
+  const ptsBeforeRefund = db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points
+  r = await admin.req(`/admin/orders/${order.id}/refund`, { method: 'POST', form: { note: '单测退款', back: '/admin/orders' } })
+  check(r.status === 302 && r.location.includes('ok=') && db.prepare('SELECT status, refund_note FROM orders WHERE id=?').get(order.id).status === 'refunded' && db.prepare('SELECT refund_note FROM orders WHERE id=?').get(order.id).refund_note === '单测退款', '订单退款标记为 refunded 并记录备注')
+  check(db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === ptsBeforeRefund + 100, '退款后积分原路返还 100')
+  check(db.prepare("SELECT * FROM point_logs WHERE user_id=? AND type='refund'").get(u.id)?.delta === 100, '退款写入积分流水 type=refund')
+  r = await admin.req(`/admin/orders/${order.id}/refund`, { method: 'POST', form: { note: '重复退款', back: '/admin/orders' } })
+  check(r.status === 302 && r.location.includes('err=') && db.prepare('SELECT points FROM users WHERE id=?').get(u.id).points === ptsBeforeRefund + 100, '同一订单不能重复退款')
+  r = await admin.req('/admin/orders?status=refunded')
+  check(r.status === 200 && r.text.includes(order.order_no) && r.text.includes('已退款'), '订单按已退款状态筛选')
+  r = await admin.req(`/admin/orders/${order.id}/resend`, { method: 'POST', form: { back: '/admin/orders' } })
+  check(r.status === 302 && r.location.includes('err='), '未配置邮件服务时补发邮件给出提示')
+  r = await user.req('/me/points.csv')
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('text/csv') && r.text.includes('时间,类型,变动,余额,说明,关联单号') && r.text.includes('每日签到') && r.text.includes('订单退款'), '个人中心积分流水 CSV 导出正常（类型中文化）')
+
+  r = await admin.req('/admin/audit')
+  check(r.status === 200 && r.text.includes('审计日志') && r.text.includes('order_refund') && r.text.includes('<code>coupon_create</code>'), '后台审计日志记录关键操作')
+  r = await admin.req('/admin/audit?action=order_')
+  check(r.status === 200 && r.text.includes('order_refund') && !r.text.includes('<code>coupon_create</code>'), '审计日志按动作前缀筛选')
+
+  // MCP：只读 scope 拒绝写工具 / 调用日志 / 定时发布 / 商品分类
+  r = await admin.req('/admin/keys', { method: 'POST', form: { name: '只读密钥', scope: 'read' } })
+  const key3 = (r.text.match(/nxz_[A-Za-z0-9]{40}/) || [])[0]
+  check(!!key3 && db.prepare("SELECT scope FROM api_keys WHERE name='只读密钥'").get()?.scope === 'read', '后台可生成只读 MCP 密钥')
+  const callTool3 = async (id, name, args) => {
+    const res = await mcp.req('/mcp', { method: 'POST', json: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }, bearer: key3 })
+    return JSON.parse(res.text)
+  }
+  out = await callTool3(30, 'create_post', { title: '只读密钥不该能发', content: 'x' })
+  check(out.result.isError === true && out.result.content[0].text.includes('只读'), '只读密钥调用写工具被拒绝')
+  check(!db.prepare("SELECT id FROM posts WHERE title='只读密钥不该能发'").get(), '被拒绝的写操作不产生数据')
+  out = await callTool3(31, 'list_posts', { limit: 3 })
+  check(!out.result.isError, '只读密钥可调用查询类工具')
+  out = await callTool3(32, 'get_stats', {})
+  check(!out.result.isError, '只读密钥可调用 get_stats')
+  const roLogs = db.prepare('SELECT * FROM api_key_logs WHERE key_id=(SELECT id FROM api_keys WHERE name=?)').all('只读密钥')
+  check(roLogs.length === 3 && roLogs.some((l) => l.tool === 'create_post' && l.ok === 0) && roLogs.some((l) => l.tool === 'list_posts' && l.ok === 1), 'MCP 调用写入 api_key_logs（含失败）')
+  r = await admin.req('/admin/keys')
+  check(r.status === 200 && r.text.includes('调用日志') && r.text.includes('只读'), '后台密钥页展示权限与最近调用日志')
+  out = await callTool2(33, 'create_post', { title: 'MCP 定时文章', content: 'MCP 定时正文', status: 'scheduled', publish_at: futureLocal })
+  const mcpSched = db.prepare("SELECT * FROM posts WHERE title='MCP 定时文章'").get()
+  check(!out.result.isError && mcpSched && mcpSched.status === 'scheduled' && !!mcpSched.publish_at && !!mcpSched.preview_token, 'MCP create_post 支持定时发布与预览 token')
+  out = await callTool2(34, 'update_post', { id: mcpPost.id, content: '## MCP 更新正文\n\n新内容' })
+  check(!out.result.isError && db.prepare('SELECT COUNT(*) n FROM post_revisions WHERE post_id=?').get(mcpPost.id).n >= 1, 'MCP update_post 修改正文时保存版本历史')
+  out = await callTool2(35, 'create_product', { title: 'MCP 分类商品', price_points: 20, delivery_type: 'text', delivery_text: 'ok', category: '教程', limit_per_user: 2, stock: 3 })
+  const mcpProd = db.prepare("SELECT * FROM products WHERE title='MCP 分类商品'").get()
+  check(!out.result.isError && mcpProd && mcpProd.category === '教程' && mcpProd.limit_per_user === 2, 'MCP create_product 支持分类与限购')
+  out = await callTool2(36, 'update_product', { id: mcpProd.id, category: '会员', limit_per_user: 0 })
+  const mcpProd2 = db.prepare('SELECT category, limit_per_user FROM products WHERE id=?').get(mcpProd.id)
+  check(!out.result.isError && mcpProd2.category === '会员' && mcpProd2.limit_per_user === 0, 'MCP update_product 可更新分类与限购')
+
+  // 到货提醒
+  r = await admin.req('/admin/products/save', { method: 'POST', form: { title: '售罄测试商品', description: '用于到货提醒', price_points: '15', delivery_type: 'text', delivery_text: '到货后交付', stock: '0', status: 'active', slug: 'soldout-test' } })
+  const soldProd = db.prepare("SELECT * FROM products WHERE slug='soldout-test'").get()
+  r = await anon.req('/shop/soldout-test')
+  check(r.status === 200 && r.text.includes('alert-form') && r.text.includes('到货后提醒我'), '售罄商品展示到货提醒订阅表单')
+  r = await anon.req('/shop/soldout-test/alert', { method: 'POST', form: { email: 'wait@test.com' } })
+  check(r.status === 302 && r.location.includes('ok=') && !!db.prepare('SELECT id FROM stock_alerts WHERE product_id=? AND email=?').get(soldProd.id, 'wait@test.com'), '提交到货提醒订阅写入 stock_alerts')
+  r = await anon.req('/shop/soldout-test/alert', { method: 'POST', form: { email: 'bad-email' } })
+  check(r.status === 302 && r.location.includes('err='), '到货提醒邮箱格式错误被拒绝')
+  r = await admin.req('/admin/products/save', { method: 'POST', form: { id: String(soldProd.id), title: '售罄测试商品', description: '用于到货提醒', price_points: '15', delivery_type: 'text', delivery_text: '到货后交付', stock: '5', status: 'active', slug: 'soldout-test' } })
+  check(r.status === 302 && db.prepare('SELECT stock FROM products WHERE id=?').get(soldProd.id).stock === 5, '商品补货保存成功')
+  check(db.prepare('SELECT notified_at FROM stock_alerts WHERE product_id=?').get(soldProd.id).notified_at === null, '未配置邮件服务时不标记已通知（留待配置后发送）')
+
+  // 运维：备份 / 维护 / 孤儿图 / 数据导出 / 图片 alt / 设置缓存版本
+  r = await admin.req('/admin/system')
+  check(r.status === 200 && r.text.includes('数据与运维') && r.text.includes('立即备份数据库') && r.text.includes('孤儿图') && r.text.includes('导出'), '数据与运维页展示备份、维护、孤儿图与导出入口')
+  r = await admin.req('/admin/system/backup', { method: 'POST' })
+  const backupKey = [...s.r2.store.keys()].find((k) => k.startsWith('backup/db/') && k.endsWith('.json'))
+  check(r.status === 302 && r.location.includes('ok=') && !!backupKey && [...s.r2.store.keys()].some((k) => k.startsWith('backup/content/')), '手动备份把数据库与内容写入 R2 backup/')
+  const backupObj = backupKey ? JSON.parse(s.r2.store.get(backupKey).body.toString('utf8')) : null
+  check(backupObj && backupObj.version === 1 && Array.isArray(backupObj.tables?.posts) && Array.isArray(backupObj.tables?.orders) && !('password_hash' in (backupObj.tables?.users?.[0] || {})), '备份内容包含核心表且用户表不含密码哈希')
+  r = await admin.req('/admin/system/maintenance', { method: 'POST' })
+  check(r.status === 302 && r.location.includes('ok='), '手动执行维护任务成功')
+  s.r2.store.set('img/2020/01/orphanold00000000001.png', { body: Buffer.from(pngBytes), contentType: 'image/png', cacheControl: '', customMetadata: {}, uploaded: new Date('2020-01-01T00:00:00Z') })
+  r = await admin.req('/admin/system?orphans=1')
+  check(r.status === 200 && r.text.includes('orphanold00000000001.png'), '孤儿图扫描列出未被引用的旧图片')
+  r = await admin.req('/admin/system/orphans/delete', { method: 'POST' })
+  check(r.status === 302 && !s.r2.store.has('img/2020/01/orphanold00000000001.png'), '清理孤儿图从 R2 删除未引用图片')
+  r = await admin.req('/admin/export/content.json')
+  const expJson = JSON.parse(r.text)
+  check(r.status === 200 && expJson.version === 1 && Array.isArray(expJson.posts) && expJson.posts.length > 0 && expJson.products.length > 0, '内容导出 JSON 包含文章与商品')
+  r = await admin.req('/admin/export/users.csv')
+  check(r.status === 200 && (r.headers.get('content-type') || '').includes('text/csv') && r.text.includes('admin@test.com') && !r.text.includes('password_hash') && !r.text.includes('totp_secret'), '用户 CSV 导出不含密码与 2FA 密钥')
+  r = await admin.req('/admin/export/orders.csv')
+  check(r.status === 200 && r.text.includes(order.order_no), '订单全量 CSV 导出正常')
+  r = await admin.req('/admin/export/points.csv')
+  check(r.status === 200 && r.text.includes('时间,用户ID,用户邮箱,类型') && r.text.includes('user@test.com'), '积分流水全量 CSV 导出正常')
+
+  const fd2 = new FormData()
+  fd2.append('file', new Blob([pngBytes], { type: 'image/png' }), 'alt-test.png')
+  r = await admin.req('/admin/upload', { method: 'POST', body: fd2 })
+  const up2 = JSON.parse(r.text)
+  check(r.status === 200 && up2.ok && db.prepare('SELECT * FROM image_meta WHERE key=?').get(up2.key)?.mime === 'image/png', '上传图片写入 image_meta 元数据')
+  r = await admin.req('/admin/images/alt', { method: 'POST', form: { key: up2.key, alt: '首页配图说明', back: '/admin/images' } })
+  check(r.status === 302 && r.location.includes('ok=') && db.prepare('SELECT alt FROM image_meta WHERE key=?').get(up2.key).alt === '首页配图说明', '图片管理可保存 alt 说明')
+  r = await admin.req('/admin/images')
+  check(r.text.includes('首页配图说明') && r.text.includes('img-alt-form'), '图片管理页展示 alt 编辑表单与已保存说明')
+
+  const cv1 = db.prepare("SELECT value FROM settings WHERE key='cache_version'").get()?.value || ''
+  await new Promise((res) => setTimeout(res, 5))
+  r = await admin.req('/admin/settings', { method: 'POST', form: { about_text: '## 关于我们\n\n这是一段关于本站的说明。', announcement: '' } })
+  const cv2 = db.prepare("SELECT value FROM settings WHERE key='cache_version'").get()?.value || ''
+  check(r.status === 302 && cv1 !== cv2 && cv2 !== '', '保存站点设置后刷新缓存版本号')
+  r = await anon.req('/about')
+  check(r.text.includes('关于我们') && r.text.includes('一段关于本站的说明'), '合规页文案设置在前台生效')
+
+  r = await anon.req('/setup')
+  check(r.status === 200 && r.text.includes('站点已完成初始化'), '已有管理员后初始化页面自动关闭')
+  r = await anon.req('/setup', { method: 'POST', form: { key: 'test-setup-key-local', email: 'hacker@test.com', password: 'password123' } })
+  check(r.status === 302 && r.location.includes('err=') && !db.prepare("SELECT id FROM users WHERE email='hacker@test.com'").get(), '已有管理员后 /setup 拒绝再次初始化')
 
   // 13. Logout
   r = await user.req('/logout', { method: 'POST' })

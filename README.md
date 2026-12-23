@@ -17,6 +17,12 @@
 - 文章详情：上一篇 / 下一篇、同分类或同标签的「相关阅读」、阅读进度条
 - 全站搜索 `/search`（同时搜文章标题/摘要/正文/标签/分类与商品）、RSS `/rss.xml`、Sitemap `/sitemap.xml`
 - 404 页（带站内搜索框与快捷入口）、返回顶部按钮
+- 标签云 `/tags`、标签页 `/tag/:tag`、分类页 `/category/:slug`；博客列表分页
+- 文章目录（TOC）、代码块高亮与一键复制、正文图片点击放大（Esc / 遮罩关闭）
+- 定时发布（北京时间）、文章修订版本（保留最近 20 版，可一键恢复）、草稿预览链接（`?preview=<token>` 带 noindex）
+- 文章评论：默认待审核或自动通过（站点设置可调），蜜罐防机器人 + IP 限流 + Turnstile（可选），后台批量审核/删除
+- JSON-LD 结构化数据（Article + BreadcrumbList）、RSS、sitemap、robots.txt 由 Worker 动态输出
+- 合规页 `/about` `/shipping` `/privacy` `/terms`（文案在后台设置里改）
 
 **积分商城**
 - 商品管理（积分定价、封面、详情、排序、一键上下架、按在售/售罄/下架筛选与搜索）
@@ -31,12 +37,18 @@
 - 后台按批次生成兑换码（`NZ-XXXX-XXXX-XXXX`，去混淆字符集），可设有效期
 - 一键导出 CSV（带 BOM，Excel 直接打开）、停用单个 / 整批
 - 用户个人中心输入兑换码即时到账，重复使用 / 过期 / 停用均拒绝
-- 完整积分流水（兑换码、兑换商品、管理员调整）
+- 完整积分流水（兑换码、兑换商品、管理员调整），个人中心可导出 CSV
+- 每日签到（连续天数统计）、邀请注册（双方得积分，个人中心有邀请链接）
+- 优惠券：后台创建（满减积分 / 指定商品、限总量、有效期），下单页预检并立减，每人限用一次
+- 到货提醒：售罄商品可留邮箱订阅，补货后由定时任务发送提醒邮件（配置 `RESEND_API_KEY` 后生效）
+- 订单退款（返还积分并记录流水）、后台补发内容、订单筛选与 CSV 导出
 
 **账户与后台**
 - 邮箱 + 密码注册登录（PBKDF2-SHA256 10 万次、会话 Cookie HttpOnly/SameSite=Lax、登录失败限流）
+- 两步验证（TOTP，兼容常见验证器）+ 8 个一次性恢复码；找回密码（邮件重置链接）与管理员生成重置链接
+- 退出所有设备、修改密码（需验证当前密码）、批量操作限流
 - 首个注册用户自动成为管理员，或用 `SETUP_KEY` 在 `/setup` 初始化
-- 后台：概览统计、文章、分类、商品、图片、卡密、兑换码、订单、用户（手动调积分）、站点设置、MCP 密钥
+- 后台：概览统计、文章（含定时/修订/预览）、分类、商品、图片（alt/尺寸元数据）、卡密、兑换码、订单、用户（手动调积分/2FA 状态/生成重置链接）、评论审核、优惠券、MCP 密钥（读写 scope / 调用日志）、审计日志、站点设置、数据与运维（手动备份/维护任务/孤儿图清理/数据导出）
 - 站点设置（分组表单，保存即生效）：基础信息与 Logo 字标、首页/商城文案、顶部公告、页脚与 SEO
 - 主题外观：默认主题（浅色 / 深色 / 跟随系统）、5 套强调色、标准/宽屏布局；访客可在导航栏一键切换深浅色
 - SEO：canonical、Open Graph / Twitter Card、description/keywords 元信息、RSS、sitemap
@@ -44,7 +56,8 @@
 
 **MCP 服务端**
 - 端点：`POST /mcp`（Streamable HTTP / JSON-RPC 2.0），鉴权 `Authorization: Bearer <密钥>`
-- 密钥在后台「MCP 密钥」生成（只显示一次，存 SHA-256 哈希，可吊销）
+- 密钥在后台「MCP 密钥」生成（只显示一次，存 SHA-256 哈希，可吊销），可设 `read` / `write` 权限范围；每次调用写入调用日志（工具名、成败、耗时）
+- `create_post` / `update_post` 支持 `scheduled` + `publish_at` 定时发布、自动生成预览令牌与修订版本；商品支持 `category` 与 `limit_per_user`
 
 | 工具 | 作用 |
 | --- | --- |
@@ -77,6 +90,7 @@ MCP 客户端配置示例（Cursor / Claude 等支持远程 HTTP MCP 的客户�
 - Cloudflare Workers（静态资源 + API 同一个 Worker）+ D1（SQLite）+ R2（图片）
 - `marked` 渲染 Markdown
 - 无前端构建步骤，CSS/JS/字体在 `public/` 下直接由 Workers Assets 托管
+- Cron Trigger（每小时）：定时发布文章、清理过期会话/令牌/日志、每日备份数据库与内容到 R2、孤儿图清理、优惠券临期提醒、到货提醒邮件
 
 ## 目录结构
 
@@ -89,15 +103,19 @@ src/
     layout.tsx       公共布局（头部/公告/页脚）
     markdown.ts      Markdown 渲染
     shop.ts          兑换码核销、积分兑换（原子操作）、库存同步
+    ops.ts           审计日志、限流、一次性令牌、缓存版本、图片尺寸解析、邮件
+    totp.ts          TOTP 两步验证、恢复码
+    highlight.ts     代码块语法高亮
   routes/
     pages.tsx        前台：首页、博客、商城、登录注册、个人中心
     admin.tsx        管理后台
     mcp.ts           MCP JSON-RPC 端点与工具实现
-migrations/0001_init.sql   初始表结构（后续 0002 置顶/主题、0003 文章分类）
+migrations/0001~0004      初始表结构、置顶/主题、文章分类、优化扩展（评论/优惠券/签到/版本/令牌/审计等）
+.github/workflows/ci.yml   CI：类型检查 + 端到端测试，main 分支自动部署（需配置 CF Secrets）
 public/                    样式、脚本、图标、自托管字体（fonts/）
 scripts/
   node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets，绕开 workerd 的兼容方案）
-  test-flow.mjs      端到端流程测试（140 项断言）
+  test-flow.mjs      端到端流程测试（287 项断言）
 ```
 
 ## 本地运行
@@ -172,6 +190,10 @@ npx wrangler deploy
 - 后台接口强制管理员角色；MCP 密钥只展示一次、只存哈希、可吊销
 - 兑换码核销、积分扣减、卡密分配均用条件 UPDATE 保证原子性，库存不为负
 - D1 查询全部参数化绑定
+- 2FA（TOTP + 恢复码）、一次性令牌（重置密码/2FA 均只存哈希、限时、用后作废）
+- CSP：脚本仅允许带 nonce 的内联脚本，样式仅 `'self'`（无 `unsafe-inline`）
+- 审计日志记录管理员关键操作（登录、改密、退款、优惠券、配置变更等）
+- 每日自动备份数据库（不含密码哈希与 2FA 密钥）与内容到 R2
 
 ## License
 

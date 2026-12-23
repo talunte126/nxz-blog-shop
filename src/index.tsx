@@ -1,16 +1,26 @@
 import { Hono } from 'hono'
-import { secureHeaders } from 'hono/secure-headers'
+import { secureHeaders, NONCE } from 'hono/secure-headers'
+import type { ExecutionContext } from 'hono'
 import type { AppEnv, User } from './lib/core'
-import { fmtDate, getSettings, nowIso, str } from './lib/core'
-import { hashPassword, getSessionUser, sessionToken, originOk } from './lib/auth'
+import { getSettings, nowIso, randomString, str } from './lib/core'
+import { hashPassword, getSessionUser, sessionToken, originOk, SESSION_COOKIE } from './lib/auth'
 import { Layout, noticeFrom, withMsg } from './lib/layout'
+import { cacheVersion, runMaintenance } from './lib/ops'
 import { registerPages } from './routes/pages'
 import { registerAdmin } from './routes/admin'
 import { registerMcp } from './routes/mcp'
 
 const app = new Hono<AppEnv>()
 
-// 安全响应头（页面 + 接口统一）：防点击劫持、限制来源、收敛权限、CSP。
+// 每个请求一个 CSP nonce：内联脚本（主题启动、JSON-LD）必须带 nonce，去掉 unsafe-inline。
+app.use('*', async (c, next) => {
+  const nonce = randomString('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 20)
+  c.set('nonce', nonce)
+  c.set('secureHeadersNonce' as never, nonce as never)
+  await next()
+})
+
+// 安全响应头（页面 + 接口统一）：防点击劫持、限制来源、收敛权限、CSP（nonce 制，无 unsafe-inline）。
 app.use(
   '*',
   secureHeaders({
@@ -22,11 +32,12 @@ app.use(
       baseUri: ["'self'"],
       formAction: ["'self'"],
       frameAncestors: ["'none'"],
-      scriptSrc: ["'self'", "'unsafe-inline'"],
-      styleSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrc: ["'self'", NONCE, (c) => (c.env.TURNSTILE_SITE_KEY ? 'https://challenges.cloudflare.com' : '')],
+      styleSrc: ["'self'"],
       imgSrc: ["'self'", 'data:', 'https:'],
       fontSrc: ["'self'"],
-      connectSrc: ["'self'"],
+      connectSrc: ["'self'", (c) => (c.env.TURNSTILE_SITE_KEY ? 'https://challenges.cloudflare.com' : '')],
+      frameSrc: [(c) => (c.env.TURNSTILE_SITE_KEY ? 'https://challenges.cloudflare.com' : "'self'")],
       objectSrc: ["'none'"],
     },
   }),
@@ -43,33 +54,95 @@ app.use('*', async (c, next) => {
   await next()
 })
 
+// ---------- Anonymous public page edge cache (Cloudflare Cache API) ----------
+const CACHEABLE = /^\/(?:$|blog(?:\/[^/]+)?$|shop(?:\/[^/]+)?$|tags$|tag\/[^/]+$|category\/[^/]+$|about$|privacy$|terms$|shipping$|rss\.xml$|sitemap\.xml$|robots\.txt$)/
+const NONCE_PLACEHOLDER = '__CSP_NONCE__'
+
+app.use('*', async (c, next) => {
+  const cacheStore = (globalThis as { caches?: { default?: Cache } }).caches?.default
+  if (!cacheStore || c.req.method !== 'GET' || (c.req.header('cookie') || '').includes(`${SESSION_COOKIE}=`)) return next()
+  const url = new URL(c.req.url)
+  if (!CACHEABLE.test(url.pathname)) return next()
+  if (['ok', 'err', 'preview', 'ref', 'coupon'].some((k) => url.searchParams.has(k))) return next()
+  const nonce = c.get('nonce')
+  let key: Request
+  try {
+    // 缓存 key 必须带上查询串（?tag= / ?category= / ?page= / ?cat= 等），否则不同筛选会互相串页
+    const qs = url.search ? `${url.search}&` : '?'
+    key = new Request(`https://nxz-cache.internal${url.pathname}${qs}v=${encodeURIComponent(await cacheVersion(c.env.DB))}`, { method: 'GET' })
+    const hit = await cacheStore.match(key)
+    if (hit) {
+      const body = (await hit.text()).replaceAll(NONCE_PLACEHOLDER, nonce)
+      const headers = new Headers(hit.headers)
+      headers.delete('content-length')
+      // 旧响应的 CSP 里是旧 nonce，删掉让 secureHeaders 按当前请求重新生成
+      headers.delete('content-security-policy')
+      headers.set('x-cache', 'HIT')
+      return new Response(body, { status: hit.status, headers })
+    }
+  } catch {
+    return next()
+  }
+  await next()
+  try {
+    if (c.res.status !== 200) return
+    const ct = c.res.headers.get('content-type') || ''
+    if (!/text\/html|application\/xml|text\/plain/.test(ct)) return
+    const body = (await c.res.clone().text()).replaceAll(nonce, NONCE_PLACEHOLDER)
+    const headers = new Headers(c.res.headers)
+    headers.delete('content-length')
+    headers.set('x-cache', 'MISS')
+    const store = new Response(body, { status: 200, headers })
+    c.header('x-cache', 'MISS')
+    try {
+      c.executionCtx.waitUntil(cacheStore.put(key, store))
+    } catch {
+      await cacheStore.put(key, store)
+    }
+  } catch {
+    // caching is best-effort
+  }
+})
+
 // ---------- One-time setup ----------
 app.get('/setup', async (c) => {
   let settings: Record<string, string>
+  let adminReady = false
   try {
     settings = await getSettings(c.env.DB)
+    adminReady = !!(await c.env.DB.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first())
   } catch {
     settings = {}
   }
   const { ok, err } = noticeFrom((k) => c.req.query(k))
   const configured = !!c.env.SETUP_KEY
   return c.html(
-    <Layout title="初始化站点" settings={settings} user={null} ok={ok} err={err}>
+    <Layout title="初始化站点" settings={settings} user={null} ok={ok} err={err} nonce={c.get('nonce')}>
       <div class="auth-box">
-        <h1>初始化管理员</h1>
-        <p class="muted">
-          {configured
-            ? '填写部署时设置的 SETUP_KEY 和管理员账号。若该邮箱已注册，会被提升为管理员并重置密码。'
-            : '尚未配置 SETUP_KEY 环境变量（wrangler secret put SETUP_KEY）。也可以先直接注册，首个注册用户会自动成为管理员。'}
-        </p>
-        <form method="post" action="/setup" class="form">
-          <label>SETUP_KEY<input type="password" name="key" required autocomplete="off" /></label>
-          <label>管理员邮箱<input type="email" name="email" required autocomplete="email" /></label>
-          <label>昵称<input type="text" name="nickname" maxlength={30} value="逆行者" autocomplete="nickname" /></label>
-          <label>管理员密码（至少 8 位）<input type="password" name="password" required minlength={8} autocomplete="new-password" /></label>
-          <button class="btn btn-lg" type="submit">创建管理员</button>
-        </form>
-        <p class="muted small"><a href="/">← 返回首页</a></p>
+        <h1>{adminReady ? '站点已完成初始化' : '初始化管理员'}</h1>
+        {adminReady ? (
+          <>
+            <p class="muted">检测到已存在管理员账号，初始化入口已自动关闭（即使持有 SETUP_KEY 也不能在此重置管理员）。</p>
+            <p class="muted">如需找回管理员密码，请登录后在「个人中心 → 账号安全」修改，或由已有管理员在后台重置。</p>
+            <p class="muted small"><a href="/login">去登录 →</a></p>
+          </>
+        ) : (
+          <>
+            <p class="muted">
+              {configured
+                ? '填写部署时设置的 SETUP_KEY 和管理员账号。若该邮箱已注册，会被提升为管理员并重置密码。'
+                : '尚未配置 SETUP_KEY 环境变量（wrangler secret put SETUP_KEY）。也可以先直接注册，首个注册用户会自动成为管理员。'}
+            </p>
+            <form method="post" action="/setup" class="form">
+              <label>SETUP_KEY<input type="password" name="key" required autocomplete="off" /></label>
+              <label>管理员邮箱<input type="email" name="email" required autocomplete="email" /></label>
+              <label>昵称<input type="text" name="nickname" maxlength={30} value="逆行者" autocomplete="nickname" /></label>
+              <label>管理员密码（至少 8 位）<input type="password" name="password" required minlength={8} autocomplete="new-password" /></label>
+              <button class="btn btn-lg" type="submit">创建管理员</button>
+            </form>
+            <p class="muted small"><a href="/">← 返回首页</a></p>
+          </>
+        )}
       </div>
     </Layout>,
   )
@@ -78,6 +151,9 @@ app.get('/setup', async (c) => {
 app.post('/setup', async (c) => {
   if (!originOk(c)) return c.text('Forbidden', 403)
   if (!c.env.SETUP_KEY) return c.redirect(withMsg('/setup', 'err', '未配置 SETUP_KEY，无法初始化'))
+  const db = c.env.DB
+  const adminExists = await db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first().catch(() => null)
+  if (adminExists) return c.redirect(withMsg('/setup', 'err', '站点已完成初始化，入口已关闭'))
   const form = await c.req.parseBody()
   if (str(form.key) !== c.env.SETUP_KEY) return c.redirect(withMsg('/setup', 'err', 'SETUP_KEY 不正确'))
   const email = str(form.email).trim().toLowerCase()
@@ -85,7 +161,6 @@ app.post('/setup', async (c) => {
   const password = str(form.password)
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.redirect(withMsg('/setup', 'err', '邮箱格式不正确'))
   if (password.length < 8) return c.redirect(withMsg('/setup', 'err', '密码至少 8 位'))
-  const db = c.env.DB
   const hash = await hashPassword(password)
   const existing = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<{ id: number }>()
   if (existing) {
@@ -110,7 +185,7 @@ app.notFound(async (c) => {
     settings = {}
   }
   return c.html(
-    <Layout title="页面不存在" settings={settings} user={c.get('user')}>
+    <Layout title="页面不存在" settings={settings} user={c.get('user')} nonce={c.get('nonce')}>
       <div class="empty-state">
         <h1>404</h1>
         <p class="muted">这个页面不存在，或者已经被删掉了。</p>
@@ -130,8 +205,34 @@ app.notFound(async (c) => {
 })
 
 app.onError((err, c) => {
-  console.error('[nxz-blog-shop]', err)
-  return c.text(`服务器开小差了：${err.message}`, 500)
+  const errId = randomString('abcdefghijklmnopqrstuvwxyz0123456789', 8)
+  // 结构化错误日志：方便在 Cloudflare Observability 里按 errId / path 检索。
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      errId,
+      method: c.req.method,
+      path: new URL(c.req.url).pathname,
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? (err.stack || '').split('\n').slice(0, 5).join(' | ') : undefined,
+    }),
+  )
+  const wantsJson = (c.req.header('accept') || '').includes('application/json') || c.req.path.startsWith('/api/')
+  if (wantsJson) return c.json({ ok: false, error: '服务器内部错误', errId }, 500)
+  return c.text(`服务器开小差了，请稍后再试（错误编号：${errId}）`, 500)
 })
 
-export default app
+/** Cron / 手动维护入口：定时发布、过期清理、每日备份、孤儿图清理、兑换码临期提醒。 */
+export async function scheduled(event: { cron?: string }, env: AppEnv['Bindings'], ctx?: ExecutionContext): Promise<void> {
+  try {
+    const result = await runMaintenance(env, { ctx })
+    console.log(JSON.stringify({ level: 'info', job: 'maintenance', cron: event?.cron || 'manual', ...result }))
+  } catch (e) {
+    console.error(JSON.stringify({ level: 'error', job: 'maintenance', message: e instanceof Error ? e.message : String(e) }))
+  }
+}
+
+export default {
+  fetch: app.fetch,
+  scheduled,
+}

@@ -8,6 +8,8 @@ export interface SeoProps {
   image?: string
   type?: 'website' | 'article'
   noindex?: boolean
+  /** JSON-LD structured data (serialized object) rendered as an inline script with the CSP nonce. */
+  jsonLd?: string
 }
 
 export interface LayoutProps {
@@ -18,6 +20,8 @@ export interface LayoutProps {
   ok?: string
   err?: string
   seo?: SeoProps
+  /** CSP nonce for the inline theme-boot script. */
+  nonce?: string
   /** 'site' = 通用页头页脚；'home' = 首页方案 A 的报头 / 页脚 */
   chrome?: 'site' | 'home'
   /** 首页报头需要的卷号与主题（可选） */
@@ -33,6 +37,7 @@ export interface AdminLayoutProps {
   ok?: string
   err?: string
   counts?: NavCounts
+  nonce?: string
   children?: any
 }
 
@@ -75,6 +80,10 @@ export const ICON_PATHS: Record<string, string> = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   cards: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/>',
+  comments: '<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/>',
+  coupons: '<path d="M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z"/><path d="M12 8v8"/>',
+  audit: '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  system: '<ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/>',
 }
 
 export const Icon: FC<{ name: string; class?: string }> = ({ name, class: cls }) => (
@@ -91,9 +100,10 @@ interface DocProps {
   settings: Record<string, string>
   seo?: SeoProps
   bodyClass?: string
+  nonce?: string
 }
 
-const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass, children }) => {
+const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass, nonce, children }) => {
   const siteName = settings.site_name || '逆行者AI'
   const subtitle = settings.site_subtitle || ''
   const mode = ['light', 'dark', 'auto'].includes(settings.theme_mode) ? settings.theme_mode : 'light'
@@ -125,7 +135,8 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
         <link rel="alternate" type="application/rss+xml" title={`${siteName} · RSS`} href="/rss.xml" />
         <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
         <link rel="stylesheet" href="/style.css" />
-        <script dangerouslySetInnerHTML={{ __html: THEME_BOOT }} />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_BOOT }} />
+        {seo?.jsonLd ? <script type="application/ld+json" nonce={nonce} dangerouslySetInnerHTML={{ __html: seo.jsonLd }} /> : null}
       </head>
       <body class={bodyClass}>
         {children}
@@ -139,7 +150,7 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
 /* Public site layout                                                  */
 /* ------------------------------------------------------------------ */
 export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
-  const { title, settings, user, active, ok, err, seo, chrome = 'site', homeMeta, children } = props
+  const { title, settings, user, active, ok, err, seo, nonce, chrome = 'site', homeMeta, children } = props
   const siteName = settings.site_name || '逆行者AI'
   const subtitle = settings.site_subtitle || ''
   const logomark = (settings.logo_mark || '逆').slice(0, 2)
@@ -167,7 +178,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
   )
 
   return (
-    <Doc title={title} settings={settings} seo={seo} bodyClass={home ? 'page-home' : undefined}>
+    <Doc title={title} settings={settings} seo={seo} nonce={nonce} bodyClass={home ? 'page-home' : undefined}>
       <a class="skip-link" href="#main">跳到正文</a>
       {home ? (
         <header class="home-mast">
@@ -281,6 +292,8 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
               <a href="/blog">文章</a>
               <a href="/shop">积分商城</a>
               <a href="/search">搜索</a>
+              <a href="/tags">标签</a>
+              <a href="/about">关于</a>
               <a href="/rss.xml">RSS</a>
               {user ? <a href="/me">个人中心</a> : <a href="/login">登录</a>}
             </nav>
@@ -301,6 +314,11 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
               <a href="/shop">积分商城</a>
               <a href="/me">个人中心</a>
               <a href="/search">搜索</a>
+              <a href="/tags">标签</a>
+              <a href="/about">关于</a>
+              <a href="/shipping">发货说明</a>
+              <a href="/privacy">隐私政策</a>
+              <a href="/terms">服务条款</a>
               <a href="/rss.xml">RSS</a>
               {settings.icp ? <span class="muted small">{settings.icp}</span> : null}
             </nav>
@@ -319,13 +337,17 @@ const ADMIN_TABS: Record<string, string> = {
   dashboard: '概览',
   posts: '文章',
   categories: '分类',
+  comments: '评论',
   images: '图片',
   products: '商品',
+  coupons: '优惠券',
   codes: '兑换码',
   orders: '订单',
   users: '用户',
   settings: '站点设置',
   keys: 'MCP 密钥',
+  audit: '审计日志',
+  system: '数据与运维',
 }
 
 export const ADMIN_NAV_GROUPS: Array<{
@@ -338,6 +360,7 @@ export const ADMIN_NAV_GROUPS: Array<{
       { key: 'dashboard', label: '概览', href: '/admin', icon: 'dashboard' },
       { key: 'posts', label: '文章', href: '/admin/posts', icon: 'posts', badge: 'posts' },
       { key: 'categories', label: '分类', href: '/admin/categories', icon: 'categories' },
+      { key: 'comments', label: '评论', href: '/admin/comments', icon: 'comments', badge: 'comments' },
       { key: 'images', label: '图片', href: '/admin/images', icon: 'images' },
     ],
   },
@@ -345,6 +368,7 @@ export const ADMIN_NAV_GROUPS: Array<{
     label: '经营',
     items: [
       { key: 'products', label: '商品', href: '/admin/products', icon: 'products', badge: 'products' },
+      { key: 'coupons', label: '优惠券', href: '/admin/coupons', icon: 'coupons' },
       { key: 'codes', label: '兑换码', href: '/admin/codes', icon: 'codes', badge: 'codes' },
       { key: 'orders', label: '订单', href: '/admin/orders', icon: 'orders', badge: 'orders' },
     ],
@@ -355,12 +379,14 @@ export const ADMIN_NAV_GROUPS: Array<{
       { key: 'users', label: '用户', href: '/admin/users', icon: 'users' },
       { key: 'settings', label: '站点设置', href: '/admin/settings', icon: 'settings' },
       { key: 'keys', label: 'MCP 密钥', href: '/admin/keys', icon: 'keys' },
+      { key: 'audit', label: '审计日志', href: '/admin/audit', icon: 'audit' },
+      { key: 'system', label: '数据与运维', href: '/admin/system', icon: 'system' },
     ],
   },
 ]
 
 export const AdminLayout: FC<AdminLayoutProps> = (props) => {
-  const { title, settings, user, tab, ok, err, counts, children } = props
+  const { title, settings, user, tab, ok, err, counts, nonce, children } = props
   const siteName = settings.site_name || '逆行者AI'
   const subtitle = settings.site_subtitle || ''
   const logomark = (settings.logo_mark || '逆').slice(0, 2)
@@ -368,7 +394,7 @@ export const AdminLayout: FC<AdminLayoutProps> = (props) => {
   const avatar = (email || '管').trim().charAt(0).toUpperCase()
   const tabLabel = ADMIN_TABS[tab] || '管理后台'
   return (
-    <Doc title={title} settings={settings} seo={{ noindex: true }} bodyClass="page-admin">
+    <Doc title={title} settings={settings} seo={{ noindex: true }} nonce={nonce} bodyClass="page-admin">
       <a class="skip-link" href="#main">跳到正文</a>
       <div class="adm">
         <aside class="adm-side">
