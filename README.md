@@ -116,6 +116,7 @@ public/                    样式、脚本、图标、自托管字体（fonts/�
 scripts/
   node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets，绕开 workerd 的兼容方案）
   test-flow.mjs      端到端流程测试（287 项断言）
+  publish/           本地发布工具：封面渲染自检 + 上传 R2 + MCP 发布 + 吊销密钥 + 线上验收（见 scripts/publish/README.md）
 ```
 
 ## 本地运行

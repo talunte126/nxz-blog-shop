@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>cover</title>
+<style>
+  /* 纸上终端 · 凭证美学 —— 与站点同一套视觉语言，自托管字体、零外部请求 */
+  @font-face {
+    font-family: 'Bricolage';
+    src: url('{{FONT_DIR}}/bricolage-latin.woff2') format('woff2');
+    font-weight: 200 800;
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'JBMono';
+    src: url('{{FONT_DIR}}/jetbrains-mono-latin.woff2') format('woff2');
+    font-weight: 100 800;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --paper: #f3f0e8;
+    --card: #fbf9f3;
+    --ink: #191510;
+    --ink-soft: #332d24;
+    --muted: #5c5347;
+    --accent: #cf4a0d;
+    --accent-deep: #b23d07;
+    --accent-wash: rgba(207, 74, 13, 0.14);
+  }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: 'Bricolage', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+    background-color: var(--paper);
+    background-image: radial-gradient(rgba(25, 21, 16, 0.13) 1px, transparent 1.2px);
+    background-size: 22px 22px;
+    color: var(--ink);
+    position: relative;
+  }
+  .frame {
+    position: absolute;
+    inset: 24px;
+    border: 1.5px solid var(--ink);
+    background: rgba(243, 240, 232, 0.86);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .mast {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 28px 11px;
+    border-bottom: 3px double var(--ink);
+    font-family: 'JBMono', monospace;
+    font-size: 12px;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+    font-weight: 600;
+    flex: none;
+    white-space: nowrap;
+  }
+  .mast .dot { color: var(--accent); }
+  .body { flex: 1; min-height: 0; flex-direction: row; gap: 28px; padding: 30px 38px 0 40px; display: flex; }
+  .left { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  h1 { font-size: 62px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.12; margin-top: 18px; }
+  .em { color: var(--accent); position: relative; display: inline-block; }
+  .em::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: -4px;
+    bottom: 5px;
+    height: 11px;
+    background: rgba(207, 74, 13, 0.22);
+    z-index: -1;
+  }
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: 'JBMono', monospace;
+    font-size: 12.5px;
+    letter-spacing: 0.16em;
+    font-weight: 600;
+    color: var(--accent-deep);
+    text-transform: uppercase;
+  }
+  .kicker::before { content: ""; width: 24px; height: 3px; background: var(--accent); flex: none; }
+  .sub { margin-top: 16px; font-size: 21px; font-weight: 600; color: var(--ink-soft); }
+  .lede { margin-top: 12px; font-size: 15.5px; line-height: 1.7; color: var(--muted); max-width: 560px; }
+  .lede b { color: var(--ink); font-weight: 700; }
+  .chips { display: flex; gap: 8px; margin-top: 22px; flex-wrap: wrap; }
+  .chip {
+    font-family: 'JBMono', monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    border: 1.5px solid var(--ink);
+    padding: 5px 10px;
+    background: var(--card);
+    white-space: nowrap;
+  }
+  .chip.o { border-color: var(--accent); color: var(--accent-deep); }
+  .proof {
+    margin-top: auto;
+    padding-bottom: 22px;
+    display: flex;
+    align-items: baseline;
+    gap: 18px;
+    font-family: 'JBMono', monospace;
+    font-size: 11.5px;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .proof b { font-size: 24px; color: var(--ink); letter-spacing: -0.02em; margin-right: 2px; }
+  .proof .o { color: var(--accent); }
+
+  .card-wrap { width: 372px; flex: none; position: relative; display: flex; flex-direction: column; justify-content: center; }
+  .card {
+    position: relative;
+    background: var(--card);
+    border: 1.5px solid var(--ink);
+    box-shadow: 6px 6px 0 var(--ink);
+    transform: rotate(-1.1deg);
+    padding: 16px 20px 14px;
+  }
+  .c-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding-bottom: 10px; border-bottom: 1.5px dashed var(--ink); }
+  .c-head b { font-size: 19px; font-weight: 800; letter-spacing: 0.03em; white-space: nowrap; }
+  .c-head span { font-family: 'JBMono', monospace; font-size: 10px; letter-spacing: 0.16em; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .steps { list-style: none; padding: 11px 0 6px; display: flex; flex-direction: column; gap: 8px; }
+  .steps li { display: flex; align-items: flex-start; gap: 11px; }
+  .steps li i {
+    font-style: normal;
+    flex: none;
+    width: 21px;
+    height: 21px;
+    margin-top: 1px;
+    border: 1.5px solid var(--accent);
+    color: var(--accent-deep);
+    display: grid;
+    place-items: center;
+    font-family: 'JBMono', monospace;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .steps .t { min-width: 0; }
+  .steps .t b { display: block; font-size: 14px; font-weight: 700; letter-spacing: 0.01em; line-height: 1.35; }
+  .steps .t code { display: block; font-family: 'JBMono', monospace; font-size: 10.5px; color: var(--muted); font-weight: 500; margin-top: 2px; white-space: nowrap; }
+  .c-sep { border-top: 1.5px dashed var(--ink); margin: 8px 0 9px; }
+  .c-note { font-family: 'JBMono', monospace; font-size: 10px; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; line-height: 1.7; }
+  .c-note b { color: var(--accent-deep); }
+  .barcode { height: 26px; margin-top: 9px; background: repeating-linear-gradient(90deg, var(--ink) 0 2px, transparent 2px 5px, var(--ink) 5px 7px, transparent 7px 10px, var(--ink) 10px 11px, transparent 11px 15px); }
+  .stamp {
+    position: absolute;
+    left: -8px;
+    bottom: 14px;
+    transform: rotate(-6deg);
+    border: 3px solid var(--accent);
+    color: var(--accent);
+    padding: 5px 13px 6px;
+    background: rgba(251, 249, 243, 0.9);
+    text-align: center;
+    line-height: 1.15;
+  }
+  .stamp::before { content: ""; position: absolute; inset: 3px; border: 1px dashed var(--accent); pointer-events: none; }
+  .stamp b { display: block; font-size: 19px; font-weight: 800; letter-spacing: 0.12em; }
+  .stamp span { display: block; font-family: 'JBMono', monospace; font-size: 9px; letter-spacing: 0.18em; margin-top: 2px; }
+
+  .foot {
+    border-top: 1.5px solid var(--ink);
+    padding: 10px 28px 11px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 18px;
+    font-family: 'JBMono', monospace;
+    font-size: 11.5px;
+    letter-spacing: 0.05em;
+    color: #4a4236;
+    flex: none;
+    white-space: nowrap;
+  }
+  .foot b { color: var(--ink); }
+</style>
+</head>
+<body>
+  <div class="frame">
+    <div class="mast">
+      <span>{{MAST_TITLE}}</span>
+      <span>{{VOL_DATE}}</span>
+    </div>
+    <div class="body">
+      <div class="left">
+        <span class="kicker">{{KICKER}}</span>
+        <h1>{{TITLE_HTML}}</h1>
+        <p class="sub">{{SUB}}</p>
+        <p class="lede">{{LEDE}}</p>
+        <div class="chips">{{CHIPS}}</div>
+        <div class="proof">{{PROOF}}</div>
+      </div>
+      <div class="card-wrap">
+        <div class="card">
+          <div class="c-head"><b>{{CARD_TITLE}}</b><span>{{CARD_LABEL}}</span></div>
+          <ol class="steps">{{LIST_ITEMS}}</ol>
+          <div class="c-sep"></div>
+          <div class="c-note">{{NOTE}}</div>
+          <div class="barcode"></div>
+        </div>
+        <div class="stamp"><b>{{STAMP_BIG}}</b><span>{{STAMP_SMALL}}</span></div>
+      </div>
+    </div>
+    <div class="foot">
+      <span>{{FOOT_LEFT}}</span>
+      <span>{{FOOT_RIGHT}}</span>
+    </div>
+  </div>
+</body>
+</html>
