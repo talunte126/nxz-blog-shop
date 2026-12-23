@@ -349,8 +349,15 @@ try {
 
   // 12h. 新版首页 / 搜索 / RSS / 图片管理
   r = await anon.req('/')
-  check(r.status === 200 && r.text.includes('home-hero') && r.text.includes('hero-ticket') && r.text.includes('class="flow"'), '首页渲染新版 Hero、票根与三步流程')
-  check(r.text.includes('最新文章') && r.text.includes('积分好物') && r.text.includes('featured'), '首页包含头条文章与积分好物板块')
+  check(r.status === 200 && r.text.includes('home-mast') && r.text.includes('lead-feature') && r.text.includes('lead-search') && r.text.includes('name="theme-color"'), '首页渲染方案 A 报头、头版、站内搜索与 theme-color')
+  check(r.text.includes('最新文章') && r.text.includes('积分好物') && r.text.includes('rail-shop') && r.text.includes('hcard'), '首页包含最新文章卡片与积分商城侧栏入口')
+  check(r.text.includes('id="form-error"') === false && r.text.includes('data-to-top') && r.text.includes('aria-current="page"'), '首页无残留错误提示，含回到顶部与当前页 aria-current')
+  r = await anon.req('/login?err=credentials')
+  check(r.status === 200 && r.text.includes('id="form-error"') && r.text.includes('aria-invalid="true"') && r.text.includes('aria-describedby="form-error"') && r.text.includes('邮箱或密码不正确'), '登录失败带错误提示、字段 aria-invalid 与 aria-describedby')
+  r = await anon.req('/admin')
+  check(r.status === 302 && r.headers.get('location').includes('/login'), '未登录访问后台仍跳转登录')
+  r = await anon.req('/search?q=zzz-no-such-thing')
+  check(r.status === 200 && r.text.includes('没找到'), '搜索无结果给出空态提示')
   r = await anon.req('/blog/first-post')
   check(r.status === 200 && r.text.includes('post-nav'), '文章页展示上一篇 / 下一篇导航')
   r = await anon.req('/search?q=' + encodeURIComponent('提示词'))

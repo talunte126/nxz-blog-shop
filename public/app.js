@@ -1,24 +1,52 @@
-// Small progressive enhancements: copy buttons + confirm on destructive forms.
-document.addEventListener('click', function (e) {
-  var btn = e.target.closest('.copy-btn');
-  if (btn) {
+// Small progressive enhancements: copy buttons, theme sync, error focus, search shortcut, confirm, uploads.
+(function () {
+  var THEME_COLORS = { light: '#f3f0e8', dark: '#12100e' };
+
+  function applyTheme(theme) {
+    var root = document.documentElement;
+    var dark = theme === 'dark';
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    root.style.colorScheme = dark ? 'dark' : 'light';
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', dark ? THEME_COLORS.dark : THEME_COLORS.light);
+  }
+
+  // Copy buttons: keep the label, announce "已复制" to assistive tech.
+  function markCopied(btn) {
+    if (btn.dataset.copied === '1') return;
+    btn.dataset.copied = '1';
+    var old = btn.textContent;
+    btn.textContent = '';
+    // 可见文案给眼睛看，sr-only 状态只给读屏，避免二次朗读重复文案。
+    var vis = document.createElement('span');
+    vis.setAttribute('aria-hidden', 'true');
+    vis.textContent = '已复制';
+    var live = document.createElement('span');
+    live.className = 'sr-only';
+    live.setAttribute('role', 'status');
+    live.textContent = '已复制到剪贴板';
+    btn.appendChild(vis);
+    btn.appendChild(live);
+    setTimeout(function () {
+      btn.textContent = old;
+      delete btn.dataset.copied;
+    }, 1500);
+  }
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('.copy-btn');
+    if (!btn) return;
     var text = btn.getAttribute('data-copy') || '';
     if (text.charAt(0) === '/' && text.charAt(1) !== '/') text = window.location.origin + text;
-    var done = function () {
-      var old = btn.textContent;
-      btn.textContent = '已复制';
-      setTimeout(function () { btn.textContent = old; }, 1500);
-    };
+    var done = function () { markCopied(btn); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
     } else {
       fallbackCopy(text, done);
     }
-  }
-});
+  });
 
-// Theme toggle: cycles light -> dark -> auto (follow system), persisted in localStorage.
-(function () {
+  // Theme toggle: cycles light -> dark -> auto (follow system), persisted in localStorage.
   var root = document.documentElement;
   var mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   function resolve(mode) {
@@ -32,27 +60,61 @@ document.addEventListener('click', function (e) {
     var next = seq[(seq.indexOf(cur) + 1) % seq.length];
     try { localStorage.setItem('nxz_theme', next); } catch (err) {}
     root.setAttribute('data-theme-mode', next);
-    root.setAttribute('data-theme', resolve(next));
+    applyTheme(resolve(next));
   });
   if (mq) {
     var onChange = function () {
       if ((root.getAttribute('data-theme-mode') || 'light') === 'auto') {
-        root.setAttribute('data-theme', resolve('auto'));
+        applyTheme(resolve('auto'));
       }
     };
     if (mq.addEventListener) mq.addEventListener('change', onChange);
     else if (mq.addListener) mq.addListener(onChange);
   }
-})();
 
-document.addEventListener('submit', function (e) {
-  var form = e.target;
-  if (form && form.matches && form.matches('form[data-confirm]')) {
-    if (!window.confirm(form.getAttribute('data-confirm') || '确定执行该操作？')) {
-      e.preventDefault();
-    }
+  // Focus the error banner after a failed submit so keyboard / screen reader users land on it.
+  function focusError() {
+    var el = document.getElementById('form-error');
+    if (!el) return;
+    try { el.scrollIntoView({ block: 'center' }); } catch (err) {}
+    try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
   }
-});
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', focusError);
+  else focusError();
+
+  // "/" focuses the admin search box (unless already typing).
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+    var t = e.target;
+    if (t) {
+      var tag = (t.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || t.isContentEditable) return;
+    }
+    var box = document.querySelector('[data-admin-search]');
+    if (!box) return;
+    e.preventDefault();
+    box.focus();
+    if (box.select) box.select();
+  });
+
+  document.addEventListener('submit', function (e) {
+    var form = e.target;
+    if (!form || !form.matches) return;
+    if (form.matches('form[data-confirm]')) {
+      if (!window.confirm(form.getAttribute('data-confirm') || '确定执行该操作？')) {
+        e.preventDefault();
+        return;
+      }
+    }
+    // Prevent double submits (e.g. redeem / buy / delete).
+    if (form.matches('form[method="post"]')) {
+      var submitter = e.submitter || form.querySelector('button[type="submit"]');
+      if (submitter && !submitter.disabled) {
+        setTimeout(function () { submitter.disabled = true; }, 0);
+      }
+    }
+  });
+}());
 
 // Image upload to R2 (admin forms): cover fields + insert into Markdown editors.
 (function () {
@@ -187,9 +249,12 @@ document.addEventListener('submit', function (e) {
   var btn = document.querySelector('[data-to-top]');
   if (!btn) return;
   function update() {
-    if (window.scrollY > 420) btn.classList.add('show');
-    else btn.classList.remove('show');
+    var on = window.scrollY > 420;
+    btn.classList.toggle('show', on);
+    // 隐藏时移出 Tab 顺序（仍可被脚本聚焦），显示时恢复键盘可达。
+    btn.tabIndex = on ? 0 : -1;
   }
+  btn.tabIndex = -1;
   window.addEventListener('scroll', update, { passive: true });
   update();
   btn.addEventListener('click', function () {

@@ -17,6 +17,26 @@ import { Layout, noticeFrom, withMsg } from '../lib/layout'
 import { renderMarkdown } from '../lib/markdown'
 import { purchaseProduct, redeemPointsCode } from '../lib/shop'
 
+/** 登录 / 注册错误码 → 文案 + 需要标红的字段（URL 里只传短码，文案在服务端映射） */
+const AUTH_ERRORS: Record<string, { msg: string; fields: Array<'email' | 'password'> }> = {
+  credentials: { msg: '邮箱或密码不正确，请重新输入。', fields: ['email', 'password'] },
+  rate: { msg: '尝试过于频繁，请 15 分钟后再试。', fields: [] },
+  bad_email: { msg: '邮箱格式不正确，请检查后重试。', fields: ['email'] },
+  weak_password: { msg: '密码至少 8 位，请换一个更长一点的密码。', fields: ['password'] },
+  email_exists: { msg: '该邮箱已注册，请直接登录。', fields: ['email'] },
+  register_failed: { msg: '注册失败，请重试。', fields: [] },
+}
+
+function authNotice(query: (k: string) => string | undefined): {
+  ok?: string
+  err?: string
+  invalid: Array<'email' | 'password'>
+} {
+  const { ok, err } = noticeFrom(query)
+  const hit = err ? AUTH_ERRORS[err] : undefined
+  return { ok, err: err ? (hit ? hit.msg : err) : undefined, invalid: hit ? hit.fields : [] }
+}
+
 export function registerPages(app: Hono<AppEnv>): void {
   // ---------- Uploaded images (served from R2) ----------
   app.get('/img/*', async (c) => {
@@ -37,7 +57,7 @@ export function registerPages(app: Hono<AppEnv>): void {
     return new Response(obj.body, { status: 200, headers })
   })
 
-  // ---------- Home ----------
+  // ---------- Home（方案 A：技术刊物报头 + 头版 + 左文右栏） ----------
   app.get('/', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
@@ -47,11 +67,11 @@ export function registerPages(app: Hono<AppEnv>): void {
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM posts p LEFT JOIN categories c ON c.id = p.category_id
          WHERE p.status = 'published'
-         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 5`,
+         ORDER BY p.pinned DESC, p.published_at DESC, p.id DESC LIMIT 7`,
       )
       .all<Post>()
     const { results: products } = await db
-      .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC LIMIT 6")
+      .prepare("SELECT * FROM products WHERE status = 'active' ORDER BY sort DESC, id DESC LIMIT 3")
       .all<Product>()
     const { results: cats } = await db
       .prepare(
@@ -59,166 +79,201 @@ export function registerPages(app: Hono<AppEnv>): void {
          FROM categories c ORDER BY c.sort DESC, c.id ASC`,
       )
       .all<Category & { post_count: number }>()
+    const { results: tagRows } = await db
+      .prepare("SELECT tags FROM posts WHERE status = 'published' AND tags IS NOT NULL AND tags != ''")
+      .all<{ tags: string }>()
     const countOf = async (sql: string) => (await db.prepare(sql).first<{ n: number }>())?.n ?? 0
-    const stats = {
-      posts: await countOf("SELECT COUNT(*) AS n FROM posts WHERE status = 'published'"),
-      products: await countOf("SELECT COUNT(*) AS n FROM products WHERE status = 'active'"),
-      orders: await countOf('SELECT COUNT(*) AS n FROM orders'),
+    const totalPosts = await countOf("SELECT COUNT(*) AS n FROM posts WHERE status = 'published'")
+
+    const tagCount = new Map<string, number>()
+    for (const row of tagRows ?? []) {
+      for (const t of parseTags(row.tags)) tagCount.set(t, (tagCount.get(t) || 0) + 1)
     }
+    const hotTags = [...tagCount.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([t]) => t)
+
     const allPosts = posts ?? []
     const [featured, ...restPosts] = allPosts
+    const cards = restPosts.slice(0, 6)
+    const productList = products ?? []
     const categories = (cats ?? []).filter((ct) => (ct.post_count || 0) > 0)
+    const siteName = settings.site_name || '逆行者AI'
+    const heroTitle = splitHeroTitle(settings.hero_title || '把 AI 用明白，把好用的方法留下来')
+    const heroDesc =
+      settings.hero_desc ||
+      '记录我在 AI 应用、独立开发与 Cloudflare 全家桶里的实战：能跑通的代码、踩过的坑，以及值得你花时间的工具。'
+    const kicker = settings.hero_badge || "编辑的话 / EDITOR'S NOTE"
+    const shopIntro = truncate(settings.shop_intro || '兑换码换积分，积分换卡密。自动发货，不接支付。', 56)
+
     return c.html(
-      <Layout settings={settings} user={user} active="home" seo={{ path: '/', description: settings.hero_desc }}>
-        <section class="home-hero">
-          <div class="hero-copy">
-            <span class="eyebrow">{settings.hero_badge || '逆行者AI · 博客 + 积分商城'}</span>
-            <h1 class="hero-title">{settings.hero_title}</h1>
-            <p class="hero-desc">{settings.hero_desc}</p>
-            <div class="hero-actions">
-              <a class="btn btn-lg" href="/shop">逛积分商城 <span aria-hidden="true">→</span></a>
-              <a class="btn ghost btn-lg" href="/blog">读博客文章</a>
-            </div>
-            <dl class="hero-stats">
-              <div>
-                <dt>实战文章</dt>
-                <dd>{stats.posts}</dd>
-              </div>
-              <div>
-                <dt>积分好物</dt>
-                <dd>{stats.products}</dd>
-              </div>
-              <div>
-                <dt>已兑换</dt>
-                <dd>{stats.orders}</dd>
-              </div>
-            </dl>
+      <Layout
+        settings={settings}
+        user={user}
+        active="home"
+        chrome="home"
+        homeMeta={{ posts: totalPosts, topics: categories.map((ct) => ct.name) }}
+        seo={{ path: '/', description: settings.hero_desc }}
+      >
+        {/* 头版 */}
+        <section class="lead" aria-labelledby="home-h1">
+          <div class="lead-copy">
+            <p class="kicker">{kicker}</p>
+            <h1 id="home-h1">
+              {heroTitle.head}
+              {heroTitle.em ? (
+                <>
+                  <br />
+                  <em>{heroTitle.em}</em>
+                </>
+              ) : null}
+            </h1>
+            <p class="lead-desc">{heroDesc}</p>
+            <form class="lead-search" method="get" action="/search" role="search">
+              <label class="sr-only" for="home-q">搜索文章、标签或关键词</label>
+              <input id="home-q" type="search" name="q" placeholder="搜索文章、标签或关键词…" autocomplete="off" enterkeyhint="search" />
+              <button class="btn" type="submit">搜索</button>
+            </form>
+            <p class="lead-stats">
+              <span><b>{totalPosts}</b> 篇长文</span>
+              <span><b>{categories.length}</b> 个主题</span>
+              <span><b>每周</b> 更新</span>
+            </p>
           </div>
-          <aside class="hero-ticket" aria-label="积分玩法示意">
-            <div class="ticket">
-              <div class="ticket-head">
-                <span class="ticket-kicker">积分兑换券</span>
-                <span class="ticket-serial">NO.{String(stats.orders + 1).padStart(4, '0')}</span>
+
+          {featured ? (
+            <article class="lead-feature">
+              <div class="plate">
+                <i>本期头条</i>
+                {featured.category_name ? <i class="r">{featured.category_name}</i> : null}
+                {featured.cover ? (
+                  <img src={featured.cover} alt="" width="640" height="360" fetchpriority="high" decoding="async" />
+                ) : (
+                  <b aria-hidden="true">{plateMark(featured)}</b>
+                )}
               </div>
-              <div class="ticket-body">
-                <div class="ticket-words">
-                  <span>读文章</span>
-                  <span>攒积分</span>
-                  <span class="accent">换好物</span>
+              <div class="feat-body">
+                <span class="feat-cat">{featured.category_name || '未分类'}{featured.pinned ? ' · 置顶' : ''}</span>
+                <h2><a href={`/blog/${encodeURIComponent(featured.slug)}`}>{featured.title}</a></h2>
+                <p>{featured.excerpt || truncate(plainText(featured.content || ''), 110)}</p>
+                <div class="feat-meta">
+                  <span>{fmtDate(featured.published_at || featured.created_at)}</span>
+                  <span>{readMinutes(featured.content || featured.excerpt || '')} 分钟阅读</span>
+                  <span>{siteName}</span>
                 </div>
-                <div class="ticket-barcode" aria-hidden="true" />
               </div>
-              <div class="ticket-perf" aria-hidden="true" />
-              <div class="ticket-stub">
-                <span>兑换码</span>
-                <span>积分到账</span>
-                <span>自动发卡</span>
+            </article>
+          ) : (
+            <article class="lead-feature">
+              <div class="plate">
+                <i>本期头条</i>
+                <b aria-hidden="true">AI</b>
               </div>
-            </div>
-            <p class="ticket-note muted small">不接支付 · 兑换码充值 · 卡密自动发货</p>
-          </aside>
+              <div class="feat-body">
+                <span class="feat-cat">还没发文</span>
+                <h2>第一篇长文正在路上</h2>
+                <p>登录后台或用 MCP 发布第一篇文章，这里会自动出现本期头条。</p>
+                <div class="feat-meta"><span>等待第一篇</span></div>
+              </div>
+            </article>
+          )}
         </section>
 
-        <ol class="flow" aria-label="积分怎么用">
-          <li>
-            <span class="flow-no">01</span>
-            <div>
-              <strong>拿兑换码</strong>
-              <p class="muted">购买一枚 NZ 开头的兑换码，联系方式见页脚。</p>
+        {/* 正文两栏 */}
+        <div class="home-cols">
+          <section class="posts-col" aria-labelledby="latest-heading">
+            <div class="sec-head">
+              <h2 id="latest-heading">最新文章</h2>
+              {categories.length > 0 ? (
+                <nav class="cats" aria-label="文章分类">
+                  <a class="on" href="/blog">全部</a>
+                  {categories.map((ct) => (
+                    <a href={`/blog?category=${encodeURIComponent(ct.slug)}`}>{ct.name}</a>
+                  ))}
+                </nav>
+              ) : null}
             </div>
-          </li>
-          <li>
-            <span class="flow-no">02</span>
-            <div>
-              <strong>换成积分</strong>
-              <p class="muted">登录后在「个人中心」输入兑换码，积分即时到账。</p>
-            </div>
-          </li>
-          <li>
-            <span class="flow-no">03</span>
-            <div>
-              <strong>换走好物</strong>
-              <p class="muted">在积分商城兑换，卡密或内容自动发到「我的订单」。</p>
-            </div>
-          </li>
-        </ol>
+            {cards.length === 0 ? (
+              <p class="empty">
+                {featured ? '目前只有一篇头条文章，更多文章正在写。' : '还没有文章。登录管理后台或用 MCP 发布第一篇吧。'}
+              </p>
+            ) : (
+              <div class="home-cards">
+                {cards.map((p) => {
+                  const tags = parseTags(p.tags || '')
+                  return (
+                    <article class="hcard">
+                      <div class="hcard-top">
+                        <span class="hcard-cat">{p.category_name || '未分类'}{p.pinned ? ' · 置顶' : ''}</span>
+                        <span class="hcard-date">{fmtDate(p.published_at || p.created_at).slice(5)}</span>
+                      </div>
+                      <h2><a href={`/blog/${encodeURIComponent(p.slug)}`}>{p.title}</a></h2>
+                      <p>{p.excerpt || truncate(plainText(p.content || ''), 90)}</p>
+                      <div class="hcard-foot">
+                        <span class="hcard-tags">{tags.slice(0, 2).map((t) => `#${t}`).join(' ')}</span>
+                        <span>{readMinutes(p.content || p.excerpt || '')} 分钟</span>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+            <a class="all-link" href="/blog">查看全部 {totalPosts} 篇文章 <span aria-hidden="true">→</span></a>
+          </section>
 
-        <section class="section">
-          <div class="section-head">
-            <h2>最新文章</h2>
-            <a class="more" href="/blog">全部 {stats.posts} 篇 →</a>
-          </div>
-          {categories.length > 0 ? (
-            <nav class="topic-bar" aria-label="文章分类">
-              <span class="topic-label">按主题逛</span>
-              {categories.map((ct) => (
-                <a class="cat-chip" href={`/blog?category=${encodeURIComponent(ct.slug)}`}>
-                  {ct.name} <span class="count">{ct.post_count}</span>
-                </a>
-              ))}
-            </nav>
-          ) : null}
-          {!featured ? (
-            <p class="empty">还没有文章。登录管理后台或用 MCP 发布第一篇吧。</p>
-          ) : (
-            <div class={`editorial ${restPosts.length > 0 ? 'has-side' : 'solo'}`}>
-              <FeaturedPost post={featured} />
-              {restPosts.length > 0 ? (
-                <ul class="post-index">
-                  {restPosts.map((p) => (
+          <aside class="rail" aria-label="侧栏">
+            <div class="rail-box">
+              <h3>关于作者</h3>
+              <p class="about-txt"><b>{siteName}</b>，独立开发者。喜欢把复杂的工具拆开看清楚，再用最简单的方式跑通。</p>
+            </div>
+
+            {hotTags.length > 0 ? (
+              <div class="rail-box">
+                <h3>热门标签</h3>
+                <div class="rail-tags">
+                  {hotTags.map((t) => (
+                    <a href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {productList.length > 0 ? (
+              <div class="rail-box">
+                <h3>积分好物</h3>
+                <ul class="rail-goods">
+                  {productList.map((p) => (
                     <li>
-                      <a href={`/blog/${encodeURIComponent(p.slug)}`}>
-                        <span class="post-index-date">{fmtDate(p.published_at || p.created_at)}</span>
-                        <span class="post-index-main">
-                          <strong>{p.title}</strong>
-                          <span class="muted small">{p.category_name || '未分类'}{p.pinned ? ' · 置顶' : ''}</span>
-                        </span>
-                        <span class="post-index-arrow" aria-hidden="true">→</span>
+                      <a href={`/shop/${encodeURIComponent(p.slug)}`}>
+                        <span>{p.title}</span>
+                        <b>{p.price_points} 积分</b>
                       </a>
                     </li>
                   ))}
                 </ul>
-              ) : null}
-            </div>
-          )}
-        </section>
-
-        <section class="section">
-          <div class="section-head">
-            <h2>积分好物</h2>
-            <a class="more" href="/shop">进入商城 →</a>
-          </div>
-          {products.length === 0 ? (
-            <div class="shop-empty">
-              <div>
-                <strong>好物正在上架</strong>
-                <p class="muted small">商品还没上架。先去博客读两篇，过几天再来逛。</p>
               </div>
-              <a class="btn ghost" href="/blog">去读文章 →</a>
-            </div>
-          ) : (
-            <div class="product-grid">
-              {products.map((p) => (
-                <ProductCard product={p} />
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section class="contact-strip">
-          <div class="contact-copy">
-            <span class="contact-kicker">想要积分？</span>
-            <h2>先拿一枚兑换码</h2>
-            <p>每枚兑换码对应一笔积分。充值到账后，就能在积分商城兑换好物。</p>
-          </div>
-          <div class="contact-actions">
-            {settings.contact ? <code class="contact-line">{settings.contact}</code> : null}
-            {settings.contact ? (
-              <button type="button" class="btn ghost copy-btn" data-copy={settings.contact}>复制联系方式</button>
             ) : null}
-            <a class="btn" href={user ? '/me' : '/register'}>{user ? '去兑换积分 →' : '注册后兑换 →'}</a>
-          </div>
-        </section>
+
+            <a class="rail-shop" href="/shop">
+              <span class="stamp">积分商城</span>
+              <strong>读文章之外，顺手换点好物</strong>
+              <p>{shopIntro}</p>
+              <span class="go">进入商城 <span aria-hidden="true">→</span></span>
+            </a>
+
+            {settings.contact ? (
+              <div class="rail-box rail-contact">
+                <h3>获取兑换码</h3>
+                <p class="about-txt">联系站长购买兑换码，充值积分后即可兑换好物。</p>
+                <div class="rail-contact-row">
+                  <code class="rail-contact-code">{settings.contact}</code>
+                  <button type="button" class="btn btn-sm ghost copy-btn" data-copy={settings.contact}>复制</button>
+                </div>
+              </div>
+            ) : null}
+          </aside>
+        </div>
       </Layout>,
     )
   })
@@ -261,7 +316,7 @@ export function registerPages(app: Hono<AppEnv>): void {
           <p class="muted">在文章和商品里找找看。</p>
         </div>
         <form method="get" action="/search" class="search-box" role="search">
-          <input type="text" name="q" value={q} placeholder="搜文章标题、标签，或商品名称…" aria-label="搜索关键词" autofocus />
+          <input type="search" name="q" value={q} placeholder="搜文章标题、标签，或商品名称…" aria-label="搜索关键词" autocomplete="off" enterkeyhint="search" />
           <button class="btn" type="submit">搜索</button>
         </form>
         {!q ? (
@@ -510,7 +565,7 @@ ${items}
               <a class="tag" href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
             ))}
           </div>
-          {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} /> : null}
+          {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} width="1200" height="675" fetchpriority="high" decoding="async" /> : null}
           <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
         </article>
         {newerRow || olderRow ? (
@@ -567,7 +622,7 @@ ${items}
           <p class="muted">{settings.shop_intro}</p>
         </div>
         {products.length === 0 ? (
-          <p class="empty">商品正在上架中。</p>
+          <p class="empty">商城正在上新，暂时还没有可兑换的商品。可以先<a href="/me">用兑换码攒点积分</a>，等商品上架直接来换。</p>
         ) : (
           <div class="product-grid">
             {products.map((p) => (
@@ -598,7 +653,7 @@ ${items}
         <div class="detail-grid">
           <div class="detail-cover">
             {product.cover ? (
-              <img src={product.cover} alt={product.title} />
+              <img src={product.cover} alt={product.title} width="800" height="600" decoding="async" />
             ) : (
               <div class="cover-placeholder">{product.delivery_type === 'card' ? '卡密' : '数字内容'}</div>
             )}
@@ -668,7 +723,7 @@ ${items}
     if (c.get('user')) return c.redirect('/me')
     const settings = await getSettings(c.env.DB)
     const next = safeNext(c.req.query('next'))
-    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const { ok, err, invalid } = authNotice((k) => c.req.query(k))
     return c.html(
       <Layout title="注册" settings={settings} user={null} active="register" ok={ok} err={err}>
         <div class="auth-box">
@@ -678,15 +733,15 @@ ${items}
             <input type="hidden" name="next" value={next} />
             <label>
               邮箱
-              <input type="email" name="email" required placeholder="you@example.com" autocomplete="email" />
+              <input type="email" name="email" required placeholder="you@example.com" autocomplete="email" aria-invalid={invalid.includes('email') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
             <label>
               昵称（可选）
-              <input type="text" name="nickname" maxlength={30} placeholder="怎么称呼你" />
+              <input type="text" name="nickname" maxlength={30} placeholder="怎么称呼你" autocomplete="nickname" />
             </label>
             <label>
               密码（至少 8 位）
-              <input type="password" name="password" required minlength={8} autocomplete="new-password" />
+              <input type="password" name="password" required minlength={8} autocomplete="new-password" aria-invalid={invalid.includes('password') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
             <button class="btn btn-lg" type="submit">注册</button>
           </form>
@@ -706,12 +761,13 @@ ${items}
     const nickname = str(form.nickname).trim().slice(0, 30)
     const password = str(form.password)
     const next = safeNext(str(form.next))
+    const back = `/register?next=${encodeURIComponent(next)}`
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
-      return c.redirect(withMsg('/register', 'err', '邮箱格式不正确'))
+      return c.redirect(withMsg(back, 'err', 'bad_email'))
     }
-    if (password.length < 8) return c.redirect(withMsg('/register', 'err', '密码至少 8 位'))
+    if (password.length < 8) return c.redirect(withMsg(back, 'err', 'weak_password'))
     const exists = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first()
-    if (exists) return c.redirect(withMsg('/register', 'err', '该邮箱已注册，请直接登录'))
+    if (exists) return c.redirect(withMsg(back, 'err', 'email_exists'))
     const countRow = await db.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>()
     const role = (countRow?.n ?? 0) === 0 ? 'admin' : 'user'
     const hash = await hashPassword(password)
@@ -720,7 +776,7 @@ ${items}
       .prepare('INSERT INTO users (email, password_hash, nickname, role, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id')
       .bind(email, hash, nickname || email.split('@')[0], role, now, now)
       .first<{ id: number }>()
-    if (!created) return c.redirect(withMsg('/register', 'err', '注册失败，请重试'))
+    if (!created) return c.redirect(withMsg(back, 'err', 'register_failed'))
     const session = await createSession(db, created.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
     return c.redirect(next === '/' ? (role === 'admin' ? '/admin' : '/me') : next)
@@ -730,7 +786,7 @@ ${items}
     if (c.get('user')) return c.redirect('/me')
     const settings = await getSettings(c.env.DB)
     const next = safeNext(c.req.query('next'))
-    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const { ok, err, invalid } = authNotice((k) => c.req.query(k))
     return c.html(
       <Layout title="登录" settings={settings} user={null} active="login" ok={ok} err={err}>
         <div class="auth-box">
@@ -739,11 +795,11 @@ ${items}
             <input type="hidden" name="next" value={next} />
             <label>
               邮箱
-              <input type="email" name="email" required autocomplete="email" />
+              <input type="email" name="email" required autocomplete="email" aria-invalid={invalid.includes('email') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
             <label>
               密码
-              <input type="password" name="password" required autocomplete="current-password" />
+              <input type="password" name="password" required autocomplete="current-password" aria-invalid={invalid.includes('password') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
             <button class="btn btn-lg" type="submit">登录</button>
           </form>
@@ -762,15 +818,16 @@ ${items}
     const email = str(form.email).trim().toLowerCase()
     const password = str(form.password)
     const next = safeNext(str(form.next))
+    const back = `/login?next=${encodeURIComponent(next)}`
     const ip = c.req.header('cf-connecting-ip') || 'local'
     const attemptKey = `login:${email}|${ip}`
     if (await tooManyLoginAttempts(db, attemptKey)) {
-      return c.redirect(withMsg('/login', 'err', '尝试过于频繁，请 15 分钟后再试'))
+      return c.redirect(withMsg(back, 'err', 'rate'))
     }
     const user = await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>()
     if (!user || !(await verifyPassword(password, user.password_hash))) {
       await recordLoginFailure(db, attemptKey)
-      return c.redirect(`/login?err=${encodeURIComponent('邮箱或密码不正确')}&next=${encodeURIComponent(next)}`)
+      return c.redirect(withMsg(back, 'err', 'credentials'))
     }
     await clearLoginFailures(db, attemptKey)
     await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso(), user.id).run()
@@ -823,7 +880,8 @@ ${items}
           <h2>兑换码充值积分</h2>
           <p class="muted">输入你购买的兑换码，积分立即到账。</p>
           <form method="post" action="/me/redeem" class="redeem-form">
-            <input type="text" name="code" placeholder="NZ-XXXX-XXXX-XXXX" required autocomplete="off" />
+            <label class="sr-only" for="redeem-code">兑换码</label>
+            <input id="redeem-code" type="text" name="code" placeholder="NZ-XXXX-XXXX-XXXX" required autocomplete="off" autocapitalize="characters" spellcheck={false} enterkeyhint="done" />
             <button class="btn" type="submit">兑换积分</button>
           </form>
         </section>
@@ -895,35 +953,24 @@ ${items}
 }
 
 // ---------- Shared card components ----------
-function FeaturedPost({ post }: { post: Post }) {
-  const tags = parseTags(post.tags || '')
-  const excerpt = post.excerpt || truncate(plainText(post.content || ''), 110)
-  return (
-    <a class="featured" href={`/blog/${encodeURIComponent(post.slug)}`}>
-      <div class="featured-copy">
-        <div class="featured-kicker">
-          {post.pinned ? <span class="badge pin">置顶</span> : null}
-          {post.category_name ? <span class="card-cat">{post.category_name}</span> : null}
-          <span class="muted small">{fmtDate(post.published_at || post.created_at)}</span>
-        </div>
-        <h3>{post.title}</h3>
-        <p>{excerpt}</p>
-        <div class="featured-foot">
-          <span class="tags">{tags.slice(0, 3).map((t) => `#${t}`).join('  ')}</span>
-          <span class="read-more">阅读全文 <span aria-hidden="true">→</span></span>
-        </div>
-      </div>
-      <div class="featured-cover">
-        {post.cover ? (
-          <img src={post.cover} alt={post.title} />
-        ) : (
-          <div class="cover-plate" aria-hidden="true">
-            <span class="cover-plate-mark">{post.category_name || post.title.slice(0, 2)}</span>
-          </div>
-        )}
-      </div>
-    </a>
-  )
+/** 粗略估算阅读时长（中文按约 380 字/分钟） */
+function readMinutes(text: string): number {
+  const len = plainText(text).length
+  return Math.max(1, Math.round(len / 380))
+}
+
+/** 把首页大标题拆成两段：前半句 + 需要高亮强调的后半句 */
+function splitHeroTitle(raw: string): { head: string; em: string } {
+  const text = (raw || '').trim()
+  const m = text.match(/^(.+?[，,：:|｜\n])(.+)$/)
+  if (!m) return { head: text, em: '' }
+  return { head: m[1], em: m[2].trim() }
+}
+
+/** 头版「铅字」装饰：分类名或标题的前两个字 */
+function plateMark(post: Post): string {
+  const src = (post.category_name || plainText(post.title || '')).trim()
+  return src.slice(0, 2).toUpperCase() || 'AI'
 }
 
 function PostCard({ post }: { post: Post }) {
@@ -933,11 +980,15 @@ function PostCard({ post }: { post: Post }) {
     <a class="post-card" href={`/blog/${encodeURIComponent(post.slug)}`}>
       <div class="card-cover">
         {post.pinned ? <span class="card-pin">置顶</span> : null}
-        {post.cover ? <img src={post.cover} alt={post.title} loading="lazy" /> : <div class="cover-pattern" />}
+        {post.cover ? (
+          <img src={post.cover} alt={post.title} width="640" height="360" loading="lazy" decoding="async" />
+        ) : (
+          <div class="cover-pattern" />
+        )}
       </div>
       <div class="card-body">
         {post.category_name ? <span class="card-cat">{post.category_name}</span> : null}
-        <h3>{post.title}</h3>
+        <h2>{post.title}</h2>
         <p class="muted">{excerpt}</p>
         <div class="card-foot">
           <span>{fmtDate(post.published_at || post.created_at)}</span>
@@ -953,10 +1004,14 @@ function ProductCard({ product }: { product: Product }) {
   return (
     <a class="product-card" href={`/shop/${encodeURIComponent(product.slug)}`}>
       <div class="card-cover">
-        {product.cover ? <img src={product.cover} alt={product.title} loading="lazy" /> : <div class="cover-placeholder">{product.delivery_type === 'card' ? '卡密' : '数字内容'}</div>}
+        {product.cover ? (
+          <img src={product.cover} alt={product.title} width="640" height="360" loading="lazy" decoding="async" />
+        ) : (
+          <div class="cover-placeholder">{product.delivery_type === 'card' ? '卡密' : '数字内容'}</div>
+        )}
       </div>
       <div class="card-body">
-        <h3>{product.title}</h3>
+        <h2>{product.title}</h2>
         <p class="muted">{product.summary || truncate(plainText(product.description || ''), 60)}</p>
         <div class="card-foot">
           <span class="price">{product.price_points}<small> 积分</small></span>

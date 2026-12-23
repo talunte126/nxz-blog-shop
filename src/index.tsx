@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { secureHeaders } from 'hono/secure-headers'
 import type { AppEnv, User } from './lib/core'
 import { fmtDate, getSettings, nowIso, str } from './lib/core'
 import { hashPassword, getSessionUser, sessionToken, originOk } from './lib/auth'
@@ -8,6 +9,28 @@ import { registerAdmin } from './routes/admin'
 import { registerMcp } from './routes/mcp'
 
 const app = new Hono<AppEnv>()
+
+// 安全响应头（页面 + 接口统一）：防点击劫持、限制来源、收敛权限、CSP。
+app.use(
+  '*',
+  secureHeaders({
+    xFrameOptions: 'DENY',
+    referrerPolicy: 'strict-origin-when-cross-origin',
+    permissionsPolicy: { camera: [], microphone: [], geolocation: [], payment: [] },
+    contentSecurityPolicy: {
+      defaultSrc: ["'self'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+      scriptSrc: ["'self'", "'unsafe-inline'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:'],
+      fontSrc: ["'self'"],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+    },
+  }),
+)
 
 app.use('*', async (c, next) => {
   c.set('user', null)
@@ -41,9 +64,9 @@ app.get('/setup', async (c) => {
         </p>
         <form method="post" action="/setup" class="form">
           <label>SETUP_KEY<input type="password" name="key" required autocomplete="off" /></label>
-          <label>管理员邮箱<input type="email" name="email" required /></label>
-          <label>昵称<input type="text" name="nickname" maxlength={30} value="逆行者" /></label>
-          <label>管理员密码（至少 8 位）<input type="password" name="password" required minlength={8} /></label>
+          <label>管理员邮箱<input type="email" name="email" required autocomplete="email" /></label>
+          <label>昵称<input type="text" name="nickname" maxlength={30} value="逆行者" autocomplete="nickname" /></label>
+          <label>管理员密码（至少 8 位）<input type="password" name="password" required minlength={8} autocomplete="new-password" /></label>
           <button class="btn btn-lg" type="submit">创建管理员</button>
         </form>
         <p class="muted small"><a href="/">← 返回首页</a></p>
@@ -92,7 +115,7 @@ app.notFound(async (c) => {
         <h1>404</h1>
         <p class="muted">这个页面不存在，或者已经被删掉了。</p>
         <form method="get" action="/search" class="search-box" role="search">
-          <input type="text" name="q" placeholder="搜文章或商品…" aria-label="搜索关键词" />
+          <input type="search" name="q" placeholder="搜文章或商品…" aria-label="搜索关键词" autocomplete="off" enterkeyhint="search" />
           <button class="btn" type="submit">搜索</button>
         </form>
         <div class="cat-bar">

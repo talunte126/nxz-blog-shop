@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import type { D1Database } from '@cloudflare/workers-types'
-import type { AppEnv, ApiKey, Category, CodeBatch, Post, Product, RedeemCode, User } from '../lib/core'
+import type { AppEnv, ApiKey, Category, CodeBatch, NavCounts, Post, Product, RedeemCode, User } from '../lib/core'
 import {
   DEFAULT_SETTINGS,
   fmtDate,
@@ -22,30 +22,34 @@ import {
   csvCell,
 } from '../lib/core'
 import { originOk } from '../lib/auth'
-import { Layout, noticeFrom, withMsg } from '../lib/layout'
+import { AdminLayout, Icon, noticeFrom, withMsg } from '../lib/layout'
 import { recomputeCardStock } from '../lib/shop'
 
-const ADMIN_TABS: Array<{ key: string; label: string; href: string }> = [
-  { key: 'dashboard', label: '概览', href: '/admin' },
-  { key: 'posts', label: '文章', href: '/admin/posts' },
-  { key: 'categories', label: '分类', href: '/admin/categories' },
-  { key: 'products', label: '商品', href: '/admin/products' },
-  { key: 'images', label: '图片', href: '/admin/images' },
-  { key: 'codes', label: '兑换码', href: '/admin/codes' },
-  { key: 'orders', label: '订单', href: '/admin/orders' },
-  { key: 'users', label: '用户', href: '/admin/users' },
-  { key: 'keys', label: 'MCP 密钥', href: '/admin/keys' },
-  { key: 'settings', label: '站点设置', href: '/admin/settings' },
-]
+/** 侧栏计数徽标：文章总数 / 在售商品 / 未用兑换码 / 订单总数 */
+async function navCounts(db: D1Database): Promise<NavCounts> {
+  const row = await db
+    .prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM posts) AS posts,
+         (SELECT COUNT(*) FROM products WHERE status = 'active') AS products,
+         (SELECT COUNT(*) FROM redeem_codes WHERE status = 'unused') AS codes,
+         (SELECT COUNT(*) FROM orders) AS orders`,
+    )
+    .first<NavCounts>()
+  return {
+    posts: row?.posts ?? 0,
+    products: row?.products ?? 0,
+    codes: row?.codes ?? 0,
+    orders: row?.orders ?? 0,
+  }
+}
 
-function AdminNav({ tab }: { tab: string }) {
-  return (
-    <nav class="admin-nav">
-      {ADMIN_TABS.map((t) => (
-        <a class={t.key === tab ? 'active' : ''} href={t.href}>{t.label}</a>
-      ))}
-    </nav>
-  )
+/** 北京时间（UTC+8）的日期字符串与星期 */
+function beijingToday(): { date: string; weekday: string } {
+  const bj = new Date(Date.now() + 8 * 3600 * 1000)
+  const date = `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, '0')}-${String(bj.getUTCDate()).padStart(2, '0')}`
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][bj.getUTCDay()]
+  return { date, weekday }
 }
 
 async function uniqueSlug(db: D1Database, table: 'posts' | 'products' | 'categories', desired: string, excludeId?: number): Promise<string> {
@@ -76,6 +80,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const user = c.get('user') as User | null
     if (!user) return c.redirect(`/login?next=${encodeURIComponent(c.req.path)}`)
     if (user.role !== 'admin') return c.text('需要管理员权限', 403)
+    try {
+      c.set('nav', await navCounts(c.env.DB))
+    } catch {
+      // 导航计数失败不影响页面本身
+    }
     await next()
   }
   app.use('/admin', guard)
@@ -174,6 +183,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         totalSize={totalSize}
         truncatedAll={truncatedAll}
         bucketReady={!!bucket}
+        counts={c.get('nav')}
         ok={ok}
         err={err}
       />,
@@ -198,61 +208,134 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const one = async (sql: string) => (await db.prepare(sql).first<{ n: number }>())?.n ?? 0
-    const stats = {
-      posts: await one("SELECT COUNT(*) AS n FROM posts WHERE status = 'published'"),
-      drafts: await one("SELECT COUNT(*) AS n FROM posts WHERE status = 'draft'"),
-      products: await one("SELECT COUNT(*) AS n FROM products WHERE status = 'active'"),
-      orders: await one('SELECT COUNT(*) AS n FROM orders'),
-      users: await one('SELECT COUNT(*) AS n FROM users'),
-      cards: await one("SELECT COUNT(*) AS n FROM product_cards WHERE status = 'available'"),
-      unusedCodes: await one("SELECT COUNT(*) AS n FROM redeem_codes WHERE status = 'unused'"),
-    }
+    const weekAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString()
+    const bj = new Date(Date.now() + 8 * 3600 * 1000)
+    const todayStart = new Date(Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate()) - 8 * 3600 * 1000).toISOString()
+    const s =
+      (await db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM posts WHERE status = 'published') AS posts,
+             (SELECT COUNT(*) FROM posts WHERE status = 'draft') AS drafts,
+             (SELECT COUNT(*) FROM posts WHERE status = 'published' AND published_at >= ?) AS posts_week,
+             (SELECT COUNT(*) FROM products WHERE status = 'active') AS products,
+             (SELECT COUNT(*) FROM products WHERE status = 'active' AND delivery_type = 'card') AS products_card,
+             (SELECT COUNT(*) FROM products WHERE status = 'active' AND delivery_type = 'text') AS products_text,
+             (SELECT COUNT(*) FROM products WHERE status = 'active' AND stock = 0) AS soldout,
+             (SELECT COUNT(*) FROM product_cards WHERE status = 'available') AS cards,
+             (SELECT COUNT(*) FROM product_cards WHERE status = 'sold') AS cards_sold,
+             (SELECT COUNT(*) FROM product_cards WHERE status = 'disabled') AS cards_off,
+             (SELECT COUNT(*) FROM redeem_codes WHERE status = 'unused') AS codes,
+             (SELECT COUNT(*) FROM code_batches) AS batches,
+             (SELECT COUNT(*) FROM orders) AS orders,
+             (SELECT COUNT(*) FROM orders WHERE created_at >= ?) AS orders_today,
+             (SELECT COUNT(*) FROM orders WHERE status != 'delivered') AS pending_orders,
+             (SELECT COUNT(*) FROM users) AS users,
+             (SELECT COUNT(*) FROM users WHERE created_at >= ?) AS users_week`,
+        )
+        .bind(weekAgo, todayStart, weekAgo)
+        .first<Record<string, number>>()) ?? {}
+    const n = (k: string) => Number(s[k] ?? 0)
     const { results: recentOrders } = await db
-      .prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 10')
+      .prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 8')
       .all<any>()
+    const today = beijingToday()
     return c.html(
-      <Layout title="管理后台" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
-        <div class="page-head">
-          <h1>管理后台</h1>
-          <p class="muted">发布文章、管理商品与卡密库存、生成兑换码、管理 MCP 密钥。</p>
-        </div>
-        <AdminNav tab="dashboard" />
-        <div class="stat-row">
-          <div class="stat-card"><span class="stat-label">已发布文章</span><strong class="stat-value">{stats.posts}</strong><span class="muted small">草稿 {stats.drafts}</span></div>
-          <div class="stat-card"><span class="stat-label">在售商品</span><strong class="stat-value">{stats.products}</strong></div>
-          <div class="stat-card"><span class="stat-label">可用卡密</span><strong class="stat-value">{stats.cards}</strong></div>
-          <div class="stat-card"><span class="stat-label">未使用兑换码</span><strong class="stat-value">{stats.unusedCodes}</strong></div>
-          <div class="stat-card"><span class="stat-label">订单总数</span><strong class="stat-value">{stats.orders}</strong></div>
-          <div class="stat-card"><span class="stat-label">注册用户</span><strong class="stat-value">{stats.users}</strong></div>
-        </div>
-        <section class="section">
-          <div class="section-head">
-            <h2>最近订单</h2>
-            <a class="more" href="/admin/orders">全部订单 →</a>
+      <AdminLayout title="概览" settings={settings} user={c.get('user')} tab="dashboard" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head row-between">
+          <div>
+            <h1>概览</h1>
+            <p>站点今天的运行情况，一眼看完。</p>
           </div>
-          {recentOrders.length === 0 ? (
-            <p class="empty">还没有订单。</p>
-          ) : (
-            <div class="table-wrap">
-              <table class="table">
-                <thead><tr><th>时间</th><th>订单号</th><th>用户</th><th>商品</th><th>积分</th></tr></thead>
-                <tbody>
-                  {recentOrders.map((o: any) => (
-                    <tr>
-                      <td>{fmtDateTime(o.created_at)}</td>
-                      <td><code>{o.order_no}</code></td>
-                      <td>{o.email || `#${o.user_id}`}</td>
-                      <td>{o.product_title}</td>
-                      <td>{o.points_cost}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <span class="date">{today.date} · {today.weekday}</span>
+        </div>
+
+        <section class="adm-stats" aria-label="核心数据">
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="posts" class="ic ic-sm" />已发布文章</div>
+            <b>{n('posts')}</b>
+            <small>草稿 {n('drafts')} 篇 · <em>本周 +{n('posts_week')}</em></small>
+          </div>
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="products" class="ic ic-sm" />在售商品</div>
+            <b>{n('products')}</b>
+            <small>{n('products_card')} 个卡密类 · {n('products_text')} 个内容类</small>
+          </div>
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="cards" class="ic ic-sm" />可用卡密</div>
+            <b>{n('cards')}</b>
+            <small>已售 {n('cards_sold')} · 停用 {n('cards_off')}</small>
+          </div>
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="codes" class="ic ic-sm" />未用兑换码</div>
+            <b>{n('codes')}</b>
+            <small>{n('batches')} 个批次</small>
+          </div>
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="orders" class="ic ic-sm" />订单总数</div>
+            <b>{n('orders')}</b>
+            <small><em>今日 +{n('orders_today')}</em></small>
+          </div>
+          <div class="adm-stat">
+            <div class="s-top"><Icon name="users" class="ic ic-sm" />注册用户</div>
+            <b>{n('users')}</b>
+            <small><em>本周 +{n('users_week')}</em></small>
+          </div>
         </section>
-      </Layout>,
+
+        <div class="adm-cols">
+          <section class="adm-card">
+            <div class="adm-card-head">
+              <h2>最近订单</h2>
+              <a href="/admin/orders">全部订单 →</a>
+            </div>
+            {recentOrders.length === 0 ? (
+              <p class="empty adm-empty">还没有订单。</p>
+            ) : (
+              <div class="table-wrap">
+                <table class="table">
+                  <thead><tr><th>时间</th><th>订单号</th><th>用户</th><th>商品</th><th>积分</th><th>状态</th></tr></thead>
+                  <tbody>
+                    {recentOrders.map((o: any) => (
+                      <tr>
+                        <td>{fmtDateTime(o.created_at)}</td>
+                        <td><code>{o.order_no}</code></td>
+                        <td>{o.email || `#${o.user_id}`}</td>
+                        <td>{o.product_title}</td>
+                        <td>{o.points_cost}</td>
+                        <td>
+                          <span class={`badge ${o.status === 'delivered' ? 'ok' : ''}`}>{o.status === 'delivered' ? '已发货' : '处理中'}</span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <div class="adm-side-col">
+            <section class="adm-card">
+              <div class="adm-card-head"><h2>快捷操作</h2></div>
+              <div class="adm-quick">
+                <a href="/admin/posts/new"><Icon name="plus" class="ic ic-sm" /><span>写文章<small>新建博客</small></span></a>
+                <a href="/admin/products/new"><Icon name="products" class="ic ic-sm" /><span>上架商品<small>卡密 / 内容</small></span></a>
+                <a href="/admin/codes"><Icon name="codes" class="ic ic-sm" /><span>生成兑换码<small>按批次导出</small></span></a>
+                <a href="/admin/images"><Icon name="images" class="ic ic-sm" /><span>上传图片<small>进图片库</small></span></a>
+              </div>
+            </section>
+            <section class="adm-card">
+              <div class="adm-card-head"><h2>待处理</h2></div>
+              <ul class="adm-todo">
+                <li><a href="/admin/orders">待处理订单</a><b class={n('pending_orders') === 0 ? 'zero' : ''}>{n('pending_orders')}</b></li>
+                <li><a href="/admin/products?status=soldout">库存不足商品</a><b class={n('soldout') === 0 ? 'zero' : ''}>{n('soldout')}</b></li>
+                <li><a href="/admin/posts?status=draft">草稿未发布</a><b class={n('drafts') === 0 ? 'zero' : ''}>{n('drafts')} 篇</b></li>
+                <li><a href="/admin/codes">未使用兑换码</a><b class={n('codes') === 0 ? 'zero' : ''}>{n('codes')}</b></li>
+              </ul>
+            </section>
+          </div>
+        </div>
+      </AdminLayout>,
     )
   })
 
@@ -302,22 +385,21 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (q) here.set('q', q)
     const back = `/admin/posts${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
-      <Layout title="文章管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title="文章管理" settings={settings} user={c.get('user')} tab="posts" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>文章管理</h1>
-            <p class="muted">共 {counts.all} 篇 · 已发布 {counts.published} · 草稿 {counts.draft}。置顶文章会排在首页和博客列表最前。</p>
+            <p>共 {counts.all} 篇 · 已发布 {counts.published} · 草稿 {counts.draft}。置顶文章会排在首页和博客列表最前。</p>
           </div>
-          <a class="btn" href="/admin/posts/new">写文章</a>
+          <a class="btn" href="/admin/posts/new"><Icon name="plus" class="ic ic-sm" />写文章</a>
         </div>
-        <AdminNav tab="posts" />
         <div class="toolbar">
           <div class="tabs">
             <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
             <a class={`tab ${statusFilter === 'published' ? 'active' : ''}`} href={tabHref('published')}>已发布 <span class="count">{counts.published}</span></a>
             <a class={`tab ${statusFilter === 'draft' ? 'active' : ''}`} href={tabHref('draft')}>草稿 <span class="count">{counts.draft}</span></a>
           </div>
-          <form method="get" action="/admin/posts" class="search-form">
+          <form method="get" action="/admin/posts" class="search-form" role="search">
             {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
             <select name="category" aria-label="按分类筛选">
               <option value="">全部分类</option>
@@ -325,7 +407,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                 <option value={ct.slug} selected={ct.slug === catSlug}>{ct.name}</option>
               ))}
             </select>
-            <input type="text" name="q" value={q} placeholder="搜索标题 / slug / 标签 / 分类" />
+            <input type="search" name="q" value={q} placeholder="搜索标题 / slug / 标签 / 分类…" aria-label="搜索文章" autocomplete="off" enterkeyhint="search" />
             <button class="btn btn-sm ghost" type="submit">筛选</button>
           </form>
         </div>
@@ -373,15 +455,16 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </table>
           </div>
         )}
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
   app.get('/admin/posts/new', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} categories={cats ?? []} />)
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={null} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.get('/admin/posts/:id/edit', async (c) => {
@@ -389,8 +472,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const post = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(toInt(c.req.param('id'))).first<Post>()
     if (!post) return c.notFound()
     const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: cats } = await db.prepare('SELECT * FROM categories ORDER BY sort DESC, id ASC').all<Category>()
-    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} categories={cats ?? []} />)
+    return c.html(<PostFormPage settings={settings} user={c.get('user')} post={post} categories={cats ?? []} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.post('/admin/posts/save', async (c) => {
@@ -477,15 +561,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       )
       .all<Category & { total: number; published: number }>()
     return c.html(
-      <Layout title="分类管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title="分类管理" settings={settings} user={c.get('user')} tab="categories" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>分类管理</h1>
-            <p class="muted">给文章归类，前台博客页会显示分类筛选。删除分类不会删除文章，只会让文章变为「未分类」。</p>
+            <p>给文章归类，前台博客页会显示分类筛选。删除分类不会删除文章，只会让文章变为「未分类」。</p>
           </div>
-          <a class="btn" href="/admin/categories/new">新建分类</a>
+          <a class="btn" href="/admin/categories/new"><Icon name="plus" class="ic ic-sm" />新建分类</a>
         </div>
-        <AdminNav tab="categories" />
         {cats.length === 0 ? <p class="empty">还没有分类。新建一个，例如「AI 实战」「工具折腾」「思考随笔」。</p> : (
           <div class="table-wrap">
             <table class="table">
@@ -511,13 +594,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </table>
           </div>
         )}
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
   app.get('/admin/categories/new', async (c) => {
     const settings = await getSettings(c.env.DB)
-    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={null} />)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={null} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.get('/admin/categories/:id/edit', async (c) => {
@@ -525,7 +609,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const category = await db.prepare('SELECT * FROM categories WHERE id = ?').bind(toInt(c.req.param('id'))).first<Category>()
     if (!category) return c.notFound()
     const settings = await getSettings(db)
-    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={category} />)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    return c.html(<CategoryFormPage settings={settings} user={c.get('user')} category={category} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.post('/admin/categories/save', async (c) => {
@@ -606,12 +691,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (q) here.set('q', q)
     const back = `/admin/products${here.toString() ? `?${here.toString()}` : ''}`
     return c.html(
-      <Layout title="商品管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title="商品管理" settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
-          <div><h1>商品管理</h1><p class="muted">共 {counts.all} 个商品 · 在售 {counts.active} · 已售罄 {counts.soldout} · 下架 {counts.hidden}。卡密类商品库存由可用卡密数量自动计算。</p></div>
-          <a class="btn" href="/admin/products/new">新建商品</a>
+          <div><h1>商品管理</h1><p>共 {counts.all} 个商品 · 在售 {counts.active} · 已售罄 {counts.soldout} · 下架 {counts.hidden}。卡密类商品库存由可用卡密数量自动计算。</p></div>
+          <a class="btn" href="/admin/products/new"><Icon name="plus" class="ic ic-sm" />新建商品</a>
         </div>
-        <AdminNav tab="products" />
         <div class="toolbar">
           <div class="tabs">
             <a class={`tab ${!statusFilter ? 'active' : ''}`} href={tabHref('')}>全部 <span class="count">{counts.all}</span></a>
@@ -619,9 +703,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             <a class={`tab ${statusFilter === 'soldout' ? 'active' : ''}`} href={tabHref('soldout')}>已售罄 <span class="count">{counts.soldout}</span></a>
             <a class={`tab ${statusFilter === 'hidden' ? 'active' : ''}`} href={tabHref('hidden')}>下架 <span class="count">{counts.hidden}</span></a>
           </div>
-          <form method="get" action="/admin/products" class="search-form">
+          <form method="get" action="/admin/products" class="search-form" role="search">
             {statusFilter ? <input type="hidden" name="status" value={statusFilter} /> : null}
-            <input type="text" name="q" value={q} placeholder="搜索商品名称 / slug" />
+            <input type="search" name="q" value={q} placeholder="搜索商品名称 / slug…" aria-label="搜索商品" autocomplete="off" enterkeyhint="search" />
             <button class="btn btn-sm ghost" type="submit">搜索</button>
           </form>
         </div>
@@ -655,13 +739,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </table>
           </div>
         )}
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
   app.get('/admin/products/new', async (c) => {
     const settings = await getSettings(c.env.DB)
-    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={null} />)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={null} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.get('/admin/products/:id/edit', async (c) => {
@@ -669,7 +754,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const product = await db.prepare('SELECT * FROM products WHERE id = ?').bind(toInt(c.req.param('id'))).first<Product>()
     if (!product) return c.notFound()
     const settings = await getSettings(db)
-    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={product} />)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    return c.html(<ProductFormPage settings={settings} user={c.get('user')} product={product} counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.post('/admin/products/save', async (c) => {
@@ -748,21 +834,20 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .bind(id)
       .first<{ available: number | null; sold: number | null; disabled: number | null }>()
     return c.html(
-      <Layout title={`卡密 · ${product.title}`} settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title={`卡密 · ${product.title}`} settings={settings} user={c.get('user')} tab="products" ok={ok} err={err} counts={c.get('nav')}>
         <a class="back" href="/admin/products">← 返回商品管理</a>
         <div class="page-head row-between">
           <div>
             <h1>卡密库存：{product.title}</h1>
-            <p class="muted">每行一条卡密/账号，批量导入后用户兑换自动发放。可用 {cardCnt?.available ?? 0} 张 · 已售 {cardCnt?.sold ?? 0} 张 · 停用 {cardCnt?.disabled ?? 0} 张。</p>
+            <p>每行一条卡密/账号，批量导入后用户兑换自动发放。可用 {cardCnt?.available ?? 0} 张 · 已售 {cardCnt?.sold ?? 0} 张 · 停用 {cardCnt?.disabled ?? 0} 张。</p>
           </div>
           <a class="btn ghost" href={`/admin/products/${id}/cards/export.csv`}>导出全部卡密 CSV</a>
         </div>
-        <AdminNav tab="products" />
         <section class="section card">
           <h2>批量导入卡密</h2>
           <form method="post" action={`/admin/products/${id}/cards`} class="form">
             <label>卡密内容（每行一条）
-              <textarea name="cards" rows={8} placeholder="账号----密码&#10;XXXX-XXXX-XXXX-XXXX" required />
+              <textarea name="cards" rows={8} placeholder="账号----密码&#10;XXXX-XXXX-XXXX-XXXX" autocomplete="off" spellcheck={false} required />
             </label>
             <button class="btn" type="submit">导入</button>
           </form>
@@ -792,7 +877,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </div>
           )}
         </section>
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -870,20 +955,19 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       )
       .all<CodeBatch & { total: number; used: number; expires_at: string | null }>()
     return c.html(
-      <Layout title="兑换码" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title="兑换码" settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head">
           <h1>兑换码管理</h1>
-          <p class="muted">生成积分兑换码 → 导出 CSV → 在闲鱼等渠道售卖 → 用户到个人中心兑换积分。</p>
+          <p>生成积分兑换码 → 导出 CSV → 在闲鱼等渠道售卖 → 用户到个人中心兑换积分。</p>
         </div>
-        <AdminNav tab="codes" />
         <section class="section card">
           <h2>生成兑换码批次</h2>
           <form method="post" action="/admin/codes/batches" class="form grid-form">
-            <label>批次名称<input type="text" name="name" required placeholder="例如：50积分-闲鱼批次A" maxlength={60} /></label>
-            <label>单码积分<input type="number" name="points" required min="1" value="50" /></label>
-            <label>数量（1-500）<input type="number" name="quantity" required min="1" max="500" value="20" /></label>
-            <label>有效期至（可选）<input type="date" name="expires_at" /></label>
-            <label>备注<input type="text" name="note" maxlength={100} placeholder="可选" /></label>
+            <label>批次名称<input type="text" name="name" required placeholder="例如：50积分-闲鱼批次A" maxlength={60} autocomplete="off" /></label>
+            <label>单码积分<input type="number" name="points" required min="1" value="50" inputmode="numeric" autocomplete="off" /></label>
+            <label>数量（1-500）<input type="number" name="quantity" required min="1" max="500" value="20" inputmode="numeric" autocomplete="off" /></label>
+            <label>有效期至（可选）<input type="date" name="expires_at" autocomplete="off" /></label>
+            <label>备注<input type="text" name="note" maxlength={100} placeholder="可选" autocomplete="off" /></label>
             <button class="btn" type="submit">生成</button>
           </form>
         </section>
@@ -916,7 +1000,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </div>
           )}
         </section>
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -957,16 +1041,15 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .bind(id)
       .all<RedeemCode & { used_email: string | null }>()
     return c.html(
-      <Layout title={`兑换码 · ${batch.name}`} settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title={`兑换码 · ${batch.name}`} settings={settings} user={c.get('user')} tab="codes" ok={ok} err={err} counts={c.get('nav')}>
         <a class="back" href="/admin/codes">← 返回兑换码管理</a>
         <div class="page-head row-between">
           <div>
             <h1>{batch.name}</h1>
-            <p class="muted">{batch.points} 积分/码 · 共 {codes.length} 个 · 备注：{batch.note || '无'}</p>
+            <p>{batch.points} 积分/码 · 共 {codes.length} 个 · 备注：{batch.note || '无'}</p>
           </div>
           <a class="btn" href={`/admin/codes/batch/${id}/export.csv`}>导出 CSV</a>
         </div>
-        <AdminNav tab="codes" />
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>兑换码</th><th>积分</th><th>状态</th><th>使用者</th><th>使用时间</th><th>操作</th></tr></thead>
@@ -988,7 +1071,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </tbody>
           </table>
         </div>
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -1030,13 +1113,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/orders', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: orders } = await db
       .prepare('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 300')
       .all<any>()
     return c.html(
-      <Layout title="订单管理" settings={settings} user={c.get('user')} active="admin">
-        <div class="page-head"><h1>订单管理</h1><p class="muted">最近 300 笔订单。</p></div>
-        <AdminNav tab="orders" />
+      <AdminLayout title="订单管理" settings={settings} user={c.get('user')} tab="orders" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head"><h1>订单管理</h1><p>最近 300 笔订单。</p></div>
         {orders.length === 0 ? <p class="empty">还没有订单。</p> : (
           <div class="table-wrap">
             <table class="table">
@@ -1056,7 +1139,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </table>
           </div>
         )}
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -1069,9 +1152,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .prepare('SELECT id, email, nickname, role, points, created_at, last_login_at FROM users ORDER BY id DESC LIMIT 300')
       .all<User>()
     return c.html(
-      <Layout title="用户管理" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
-        <div class="page-head"><h1>用户管理</h1><p class="muted">手动调整用户积分（例如线下转账后补发）。</p></div>
-        <AdminNav tab="users" />
+      <AdminLayout title="用户管理" settings={settings} user={c.get('user')} tab="users" ok={ok} err={err} counts={c.get('nav')}>
+        <div class="page-head"><h1>用户管理</h1><p>手动调整用户积分（例如线下转账后补发）。</p></div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>ID</th><th>邮箱</th><th>昵称</th><th>角色</th><th>积分</th><th>注册时间</th><th>调整积分</th></tr></thead>
@@ -1086,8 +1168,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                   <td>{fmtDate(u.created_at)}</td>
                   <td>
                     <form method="post" action={`/admin/users/${u.id}/points`} class="inline-form adjust-form">
-                      <input type="number" name="delta" placeholder="+/-积分" required />
-                      <input type="text" name="note" placeholder="原因" maxlength={60} />
+                      <input type="number" name="delta" placeholder="+/-积分" aria-label={`为用户 ${u.email} 调整积分`} required inputmode="numeric" autocomplete="off" />
+                      <input type="text" name="note" placeholder="原因" aria-label="调整原因" maxlength={60} autocomplete="off" />
                       <button class="btn btn-sm" type="submit">调整</button>
                     </form>
                   </td>
@@ -1096,7 +1178,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             </tbody>
           </table>
         </div>
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -1125,8 +1207,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/keys', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
     const { results: keys } = await db.prepare('SELECT * FROM api_keys ORDER BY id DESC LIMIT 100').all<ApiKey>()
-    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey="" />)
+    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey="" counts={c.get('nav')} ok={ok} err={err} />)
   })
 
   app.post('/admin/keys', async (c) => {
@@ -1144,7 +1227,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .run()
     const settings = await getSettings(db)
     const { results: keys } = await db.prepare('SELECT * FROM api_keys ORDER BY id DESC LIMIT 100').all<ApiKey>()
-    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey={raw} />)
+    return c.html(<KeysPage settings={settings} user={c.get('user')} keys={keys} newKey={raw} counts={c.get('nav')} />)
   })
 
   app.post('/admin/keys/:id/revoke', async (c) => {
@@ -1160,17 +1243,16 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const modeLabel: Record<string, string> = { light: '浅色', dark: '深色', auto: '跟随系统' }
     return c.html(
-      <Layout title="站点设置" settings={settings} user={c.get('user')} active="admin" ok={ok} err={err}>
+      <AdminLayout title="站点设置" settings={settings} user={c.get('user')} tab="settings" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head row-between">
           <div>
             <h1>站点设置</h1>
-            <p class="muted">
+            <p>
               基础信息、首页文案、主题外观与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局。
             </p>
           </div>
-          <a class="btn ghost" href="/" target="_blank">预览前台 ↗</a>
+          <a class="btn ghost" href="/" target="_blank" rel="noopener">预览前台 <span aria-hidden="true">↗</span></a>
         </div>
-        <AdminNav tab="settings" />
         <form method="post" action="/admin/settings" class="form settings-form">
           {SETTING_GROUPS.map((g) => (
             <section class="card settings-section">
@@ -1181,7 +1263,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                   <label class={f.wide || f.type === 'textarea' ? 'span-2' : ''}>
                     {f.label}
                     {f.type === 'textarea' ? (
-                      <textarea name={f.key} rows={f.rows || 2} placeholder={f.placeholder || ''}>{settings[f.key] || ''}</textarea>
+                      <textarea name={f.key} rows={f.rows || 2} placeholder={f.placeholder || ''} autocomplete="off">{settings[f.key] || ''}</textarea>
                     ) : f.type === 'select' ? (
                       <select name={f.key}>
                         {(f.options || []).map(([val, text]) => (
@@ -1189,7 +1271,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                         ))}
                       </select>
                     ) : (
-                      <input type={f.type === 'url' ? 'url' : 'text'} name={f.key} value={settings[f.key] || ''} placeholder={f.placeholder || ''} />
+                      <input type={f.type === 'url' ? 'url' : 'text'} name={f.key} value={settings[f.key] || ''} placeholder={f.placeholder || ''} autocomplete="off" />
                     )}
                     {f.hint ? <span class="hint">{f.hint}</span> : null}
                     {f.key === 'accent_preset' ? (
@@ -1211,7 +1293,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             <span class="muted small" style="margin-left:0.6rem">保存后立即在整站生效（主题、强调色、布局宽度无需重新部署）。</span>
           </div>
         </form>
-      </Layout>,
+      </AdminLayout>,
     )
   })
 
@@ -1305,37 +1387,45 @@ const SETTING_GROUPS: SettingGroup[] = [
 ]
 
 // ---------- Admin form pages ----------
-function CategoryFormPage({ settings, user, category }: { settings: Record<string, string>; user: User | null; category: Category | null }) {
+interface FormPageBase {
+  settings: Record<string, string>
+  user: User | null
+  counts?: NavCounts
+  ok?: string
+  err?: string
+}
+
+function CategoryFormPage({ settings, user, category, counts, ok, err }: FormPageBase & { category: Category | null }) {
   const isEdit = !!category
   return (
-    <Layout title={isEdit ? '编辑分类' : '新建分类'} settings={settings} user={user} active="admin">
+    <AdminLayout title={isEdit ? '编辑分类' : '新建分类'} settings={settings} user={user} tab="categories" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/categories">← 返回分类管理</a>
       <div class="page-head"><h1>{isEdit ? '编辑分类' : '新建分类'}</h1></div>
       <form method="post" action="/admin/categories/save" class="form card">
         {isEdit ? <input type="hidden" name="id" value={category!.id} /> : null}
         <div class="grid-2">
-          <label>分类名称<input type="text" name="name" required value={category?.name || ''} placeholder="例如：AI 实战" maxlength={40} /></label>
-          <label>别名（URL，留空自动生成）<input type="text" name="slug" value={category?.slug || ''} placeholder="ai-practice" /></label>
+          <label>分类名称<input type="text" name="name" required value={category?.name || ''} placeholder="例如：AI 实战" maxlength={40} autocomplete="off" /></label>
+          <label>别名（URL，留空自动生成）<input type="text" name="slug" value={category?.slug || ''} placeholder="ai-practice" autocomplete="off" spellcheck={false} autocapitalize="none" /></label>
         </div>
-        <label>分类描述（可选）<textarea name="description" rows={2} maxlength={200}>{category?.description || ''}</textarea></label>
-        <label>排序（越大越靠前）<input type="number" name="sort" value={category?.sort ?? 0} /></label>
+        <label>分类描述（可选）<textarea name="description" rows={2} maxlength={200} placeholder="一句话说明这个分类收什么文章…">{category?.description || ''}</textarea></label>
+        <label>排序（越大越靠前）<input type="number" name="sort" value={category?.sort ?? 0} inputmode="numeric" /></label>
         <button class="btn" type="submit">保存</button>
       </form>
-    </Layout>
+    </AdminLayout>
   )
 }
 
-function PostFormPage({ settings, user, post, categories }: { settings: Record<string, string>; user: User | null; post: Post | null; categories: Category[] }) {
+function PostFormPage({ settings, user, post, categories, counts, ok, err }: FormPageBase & { post: Post | null; categories: Category[] }) {
   const isEdit = !!post
   return (
-    <Layout title={isEdit ? '编辑文章' : '写文章'} settings={settings} user={user} active="admin">
+    <AdminLayout title={isEdit ? '编辑文章' : '写文章'} settings={settings} user={user} tab="posts" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/posts">← 返回文章管理</a>
       <div class="page-head"><h1>{isEdit ? '编辑文章' : '写文章'}</h1></div>
       <form method="post" action="/admin/posts/save" class="form card">
         {isEdit ? <input type="hidden" name="id" value={post!.id} /> : null}
-        <label>标题<input type="text" name="title" required value={post?.title || ''} maxlength={120} /></label>
+        <label>标题<input type="text" name="title" required value={post?.title || ''} maxlength={120} placeholder="文章标题" autocomplete="off" /></label>
         <div class="grid-2">
-          <label>Slug（URL，留空自动生成）<input type="text" name="slug" value={post?.slug || ''} placeholder="my-first-post" /></label>
+          <label>Slug（URL，留空自动生成）<input type="text" name="slug" value={post?.slug || ''} placeholder="my-first-post" autocomplete="off" spellcheck={false} autocapitalize="none" /></label>
           <label>文章分类
             <select name="category_id">
               <option value="0" selected={!post?.category_id}>未分类</option>
@@ -1346,23 +1436,23 @@ function PostFormPage({ settings, user, post, categories }: { settings: Record<s
             {categories.length === 0 ? <span class="hint">暂无分类，可到 <a href="/admin/categories">分类管理</a> 新建。</span> : null}
           </label>
         </div>
-        <label>标签（逗号分隔）<input type="text" name="tags" value={post?.tags || ''} placeholder="AI, 教程" /></label>
+        <label>标签（逗号分隔）<input type="text" name="tags" value={post?.tags || ''} placeholder="AI, 教程" autocomplete="off" /></label>
         <div class="field">
-          <span class="field-label">封面图（可选）</span>
+          <label class="field-label" for="post-cover">封面图（可选）</label>
           <div class="upload-row">
-            <input type="text" id="post-cover" name="cover" value={post?.cover || ''} placeholder="https://... 或点击右侧上传图片" />
+            <input type="text" id="post-cover" name="cover" value={post?.cover || ''} placeholder="https://… 或点击右侧上传图片" autocomplete="off" spellcheck={false} inputmode="url" />
             <label class="btn btn-sm ghost upload-btn">上传图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-upload-target="post-cover" hidden /></label>
           </div>
-          <img id="post-cover-preview" class="upload-preview" src={post?.cover || ''} alt="封面预览" hidden={!post?.cover} />
+          <img id="post-cover-preview" class="upload-preview" src={post?.cover || ''} alt="封面预览" width="640" height="180" hidden={!post?.cover} />
           <span class="hint">图片上传到 Cloudflare R2（单张 ≤ 5MB），也可以直接填外部图片链接</span>
         </div>
-        <label>摘要（留空自动从正文提取）<textarea name="excerpt" rows={2}>{post?.excerpt || ''}</textarea></label>
+        <label>摘要（留空自动从正文提取）<textarea name="excerpt" rows={2} placeholder="一两句话概括这篇文章…">{post?.excerpt || ''}</textarea></label>
         <div class="field">
           <div class="editor-tools">
-            <span class="field-label">正文（Markdown）</span>
+            <label class="field-label" for="post-content">正文（Markdown）</label>
             <label class="btn btn-sm ghost upload-btn">插入图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-insert-into="post-content" hidden /></label>
           </div>
-          <textarea id="post-content" name="content" rows={18} required placeholder="# 标题&#10;&#10;正文内容...">{post?.content || ''}</textarea>
+          <textarea id="post-content" name="content" rows={18} required placeholder="# 标题&#10;&#10;正文内容…" autocomplete="off" autocapitalize="off" spellcheck={false}>{post?.content || ''}</textarea>
           <span class="hint">点「插入图片」上传到 R2 并自动写入 Markdown 图片语法（光标位置）</span>
         </div>
         <label>状态
@@ -1372,37 +1462,37 @@ function PostFormPage({ settings, user, post, categories }: { settings: Record<s
           </select>
         </label>
         <label class="check-label"><input type="checkbox" name="pinned" value="1" checked={!!post?.pinned} /> 置顶这篇文章（排在首页和博客列表最前）</label>
-        <button class="btn" type="submit">保存</button>
+        <button class="btn" type="submit">{isEdit ? '保存修改' : '保存文章'}</button>
       </form>
-    </Layout>
+    </AdminLayout>
   )
 }
 
-function ProductFormPage({ settings, user, product }: { settings: Record<string, string>; user: User | null; product: Product | null }) {
+function ProductFormPage({ settings, user, product, counts, ok, err }: FormPageBase & { product: Product | null }) {
   const isEdit = !!product
   const deliveryType = product?.delivery_type || 'card'
   return (
-    <Layout title={isEdit ? '编辑商品' : '新建商品'} settings={settings} user={user} active="admin">
+    <AdminLayout title={isEdit ? '编辑商品' : '新建商品'} settings={settings} user={user} tab="products" counts={counts} ok={ok} err={err}>
       <a class="back" href="/admin/products">← 返回商品管理</a>
       <div class="page-head"><h1>{isEdit ? '编辑商品' : '新建商品'}</h1></div>
       <form method="post" action="/admin/products/save" class="form card">
         {isEdit ? <input type="hidden" name="id" value={product!.id} /> : null}
-        <label>商品名称<input type="text" name="title" required value={product?.title || ''} maxlength={120} /></label>
+        <label>商品名称<input type="text" name="title" required value={product?.title || ''} maxlength={120} placeholder="商品名称" autocomplete="off" /></label>
         <div class="grid-2">
-          <label>Slug（留空自动生成）<input type="text" name="slug" value={product?.slug || ''} /></label>
-          <label>所需积分<input type="number" name="price_points" required min="1" value={product?.price_points || 100} /></label>
+          <label>Slug（留空自动生成）<input type="text" name="slug" value={product?.slug || ''} autocomplete="off" spellcheck={false} autocapitalize="none" /></label>
+          <label>所需积分<input type="number" name="price_points" required min="1" value={product?.price_points || 100} inputmode="numeric" /></label>
         </div>
-        <label>一句话卖点<input type="text" name="summary" value={product?.summary || ''} maxlength={200} /></label>
+        <label>一句话卖点<input type="text" name="summary" value={product?.summary || ''} maxlength={200} placeholder="一句话说明这个商品…" autocomplete="off" /></label>
         <div class="field">
-          <span class="field-label">封面图（可选）</span>
+          <label class="field-label" for="product-cover">封面图（可选）</label>
           <div class="upload-row">
-            <input type="text" id="product-cover" name="cover" value={product?.cover || ''} placeholder="https://... 或点击右侧上传图片" />
+            <input type="text" id="product-cover" name="cover" value={product?.cover || ''} placeholder="https://… 或点击右侧上传图片" autocomplete="off" spellcheck={false} inputmode="url" />
             <label class="btn btn-sm ghost upload-btn">上传图片<input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" data-upload-target="product-cover" hidden /></label>
           </div>
-          <img id="product-cover-preview" class="upload-preview" src={product?.cover || ''} alt="封面预览" hidden={!product?.cover} />
+          <img id="product-cover-preview" class="upload-preview" src={product?.cover || ''} alt="封面预览" width="640" height="180" hidden={!product?.cover} />
           <span class="hint">图片上传到 Cloudflare R2（单张 ≤ 5MB），也可以直接填外部图片链接</span>
         </div>
-        <label>商品详情（Markdown）<textarea name="description" rows={8}>{product?.description || ''}</textarea></label>
+        <label>商品详情（Markdown）<textarea name="description" rows={8} placeholder="## 包含内容&#10;&#10;- …" autocomplete="off">{product?.description || ''}</textarea></label>
         <div class="grid-2">
           <label>交付方式
             <select name="delivery_type">
@@ -1410,9 +1500,9 @@ function ProductFormPage({ settings, user, product }: { settings: Record<string,
               <option value="text" selected={deliveryType === 'text'}>固定内容（兑换后展示 delivery_text）</option>
             </select>
           </label>
-          <label>库存（卡密类自动计算；固定内容填 -1 表示不限）<input type="number" name="stock" value={product ? product.stock : 0} /></label>
+          <label>库存（卡密类自动计算；固定内容填 -1 表示不限）<input type="number" name="stock" value={product ? product.stock : 0} inputmode="numeric" /></label>
         </div>
-        <label>固定交付内容（卡密类忽略此项）<textarea name="delivery_text" rows={4}>{product?.delivery_text || ''}</textarea></label>
+        <label>固定交付内容（卡密类忽略此项）<textarea name="delivery_text" rows={4} autocomplete="off" spellcheck={false}>{product?.delivery_text || ''}</textarea></label>
         <div class="grid-2">
           <label>状态
             <select name="status">
@@ -1420,26 +1510,25 @@ function ProductFormPage({ settings, user, product }: { settings: Record<string,
               <option value="hidden" selected={product?.status === 'hidden'}>下架</option>
             </select>
           </label>
-          <label>排序（越大越靠前）<input type="number" name="sort" value={product?.sort ?? 0} /></label>
+          <label>排序（越大越靠前）<input type="number" name="sort" value={product?.sort ?? 0} inputmode="numeric" /></label>
         </div>
-        <button class="btn" type="submit">保存</button>
+        <button class="btn" type="submit">{isEdit ? '保存修改' : '保存商品'}</button>
       </form>
       {isEdit && product?.delivery_type === 'card' ? (
         <p class="muted"><a href={`/admin/products/${product.id}/cards`}>→ 去导入 / 管理该商品的卡密</a></p>
       ) : null}
-    </Layout>
+    </AdminLayout>
   )
 }
 
-function KeysPage({ settings, user, keys, newKey }: { settings: Record<string, string>; user: User | null; keys: ApiKey[]; newKey: string }) {
+function KeysPage({ settings, user, keys, newKey, counts, ok, err }: FormPageBase & { keys: ApiKey[]; newKey: string }) {
   const origin = settings.site_url || ''
   return (
-    <Layout title="MCP 密钥" settings={settings} user={user} active="admin">
+    <AdminLayout title="MCP 密钥" settings={settings} user={user} tab="keys" counts={counts} ok={ok} err={err}>
       <div class="page-head">
         <h1>MCP 密钥</h1>
-        <p class="muted">用于让 AI（Claude / Cursor / 各类 MCP 客户端）调用本站 MCP 接口，自动发博客、上架商品、导入卡密。接口地址：<code>/mcp</code>（Authorization: Bearer 密钥）。</p>
+        <p>用于让 AI（Claude / Cursor / 各类 MCP 客户端）调用本站 MCP 接口，自动发博客、上架商品、导入卡密。接口地址：<code>/mcp</code>（Authorization: Bearer 密钥）。</p>
       </div>
-      <AdminNav tab="keys" />
       {newKey ? (
         <div class="key-reveal card">
           <strong>密钥已生成，请立即复制保存（只显示这一次）：</strong>
@@ -1449,8 +1538,9 @@ function KeysPage({ settings, user, keys, newKey }: { settings: Record<string, s
       ) : null}
       <section class="section card">
         <h2>生成新密钥</h2>
-        <form method="post" action="/admin/keys" class="inline-form">
-          <input type="text" name="name" placeholder="用途备注，如 Cursor 自动发博客" maxlength={60} />
+        <form method="post" action="/admin/keys" class="inline-form key-form">
+          <label class="sr-only" for="key-name">密钥用途备注</label>
+          <input type="text" id="key-name" name="name" placeholder="用途备注，如 Cursor 自动发博客" maxlength={60} autocomplete="off" />
           <button class="btn" type="submit">生成密钥</button>
         </form>
       </section>
@@ -1484,7 +1574,7 @@ function KeysPage({ settings, user, keys, newKey }: { settings: Record<string, s
         <h2>MCP 工具一览</h2>
         <p class="muted small">工具：<code>list_posts</code> / <code>get_post</code> / <code>create_post</code> / <code>update_post</code> / <code>delete_post</code> / <code>list_categories</code> / <code>create_category</code> / <code>list_products</code> / <code>create_product</code> / <code>update_product</code> / <code>add_product_cards</code> / <code>list_orders</code> / <code>list_redeem_batches</code> / <code>generate_redeem_codes</code> / <code>get_stats</code></p>
       </section>
-    </Layout>
+    </AdminLayout>
   )
 }
 
@@ -1507,12 +1597,13 @@ interface ImagesPageProps {
   totalSize: number
   truncatedAll: boolean
   bucketReady: boolean
+  counts?: NavCounts
   ok?: string
   err?: string
 }
 
 function ImagesPage(props: ImagesPageProps) {
-  const { settings, user, items, months, month, cursor, cursorNext, totalCount, totalSize, truncatedAll, bucketReady, ok, err } = props
+  const { settings, user, items, months, month, cursor, cursorNext, totalCount, totalSize, truncatedAll, bucketReady, counts, ok, err } = props
   const base = (settings.site_url || '').replace(/\/+$/, '')
   const pageLink = (p: { month?: string; cursor?: string }) => {
     const sp = new URLSearchParams()
@@ -1524,11 +1615,11 @@ function ImagesPage(props: ImagesPageProps) {
   const back = pageLink({ month, cursor })
   const monthLabel = (m: string) => `${m.slice(0, 4)} 年 ${Number(m.slice(5, 7))} 月`
   return (
-    <Layout title="图片管理" settings={settings} user={user} active="admin" ok={ok} err={err}>
+    <AdminLayout title="图片管理" settings={settings} user={user} tab="images" ok={ok} err={err} counts={counts}>
       <div class="page-head row-between">
         <div>
           <h1>图片管理</h1>
-          <p class="muted">
+          <p>
             存于 Cloudflare R2 的全部上传图片：{totalCount}{truncatedAll ? '+' : ''} 张 · 合计 {fmtSize(totalSize)}。文章封面、正文插图、商品封面都从这里取。
           </p>
         </div>
@@ -1539,7 +1630,6 @@ function ImagesPage(props: ImagesPageProps) {
           </label>
         ) : null}
       </div>
-      <AdminNav tab="images" />
       {!bucketReady ? (
         <p class="empty">图片存储未启用：请确认 Cloudflare R2 已开通并绑定 IMAGES 存储桶。</p>
       ) : (
@@ -1555,7 +1645,7 @@ function ImagesPage(props: ImagesPageProps) {
               <span>把图片拖到这里也能上传</span>
               <span class="muted small">JPG / PNG / WebP / GIF / AVIF · 单张 ≤ 5MB</span>
             </div>
-            <p class="upload-status muted small" data-upload-status hidden />
+            <p class="upload-status muted small" data-upload-status hidden role="status" aria-live="polite" />
           </div>
           {items.length === 0 ? (
             <div class="img-empty">
@@ -1570,7 +1660,7 @@ function ImagesPage(props: ImagesPageProps) {
                 return (
                   <figure class="img-card">
                     <a class="img-thumb" href={it.url} target="_blank" rel="noopener" title="在新窗口打开原图">
-                      <img src={it.url} alt={it.name} loading="lazy" />
+                      <img src={it.url} alt={it.name} width="480" height="360" loading="lazy" decoding="async" />
                     </a>
                     <figcaption class="img-meta">
                       <span class="img-name" title={it.key}>{it.name}</span>
@@ -1597,6 +1687,6 @@ function ImagesPage(props: ImagesPageProps) {
           ) : null}
         </>
       )}
-    </Layout>
+    </AdminLayout>
   )
 }

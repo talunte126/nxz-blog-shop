@@ -10,10 +10,18 @@ export interface Env {
   SITE_URL?: string
 }
 
+export interface NavCounts {
+  posts: number
+  products: number
+  codes: number
+  orders: number
+}
+
 export interface AppEnv {
   Bindings: Env
   Variables: {
     user: User | null
+    nav?: NavCounts
   }
 }
 
