@@ -22,7 +22,7 @@ export function registerPages(app: Hono<AppEnv>): void {
   app.get('/img/*', async (c) => {
     const bucket = c.env.IMAGES
     if (!bucket) return c.text('图片存储未启用', 404)
-    const key = c.req.path.replace(/^\/img\//, '')
+    const key = c.req.path.replace(/^\//, '') // /img/2026/12/x.png -> key img/2026/12/x.png
     if (!/^img\/[A-Za-z0-9/_.-]+$/.test(key) || key.includes('..')) return c.notFound()
     const obj = await bucket.get(key)
     if (!obj) return c.notFound()

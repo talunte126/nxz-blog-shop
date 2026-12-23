@@ -325,7 +325,7 @@ try {
   fd.append('file', new Blob([pngBytes], { type: 'image/png' }), 'cover.png')
   r = await admin.req('/admin/upload', { method: 'POST', body: fd })
   const up = JSON.parse(r.text)
-  check(r.status === 200 && up.ok && /^\/img\/img\/\d{4}\/\d{2}\/[a-z0-9]{20}\.png$/.test(up.url), '后台可上传图片到 R2 并返回 /img/ 地址')
+  check(r.status === 200 && up.ok && /^\/img\/\d{4}\/\d{2}\/[a-z0-9]{20}\.png$/.test(up.url), '后台可上传图片到 R2 并返回 /img/ 地址')
   check(s.r2 && s.r2.store && s.r2.store.has(up.key), '上传的图片已写入 R2 存储')
   r = await anon.req(up.url)
   check(r.status === 200 && (r.headers.get('content-type') || '').includes('image/png') && (r.headers.get('cache-control') || '').includes('immutable'), '上传后的图片可公开访问并带长缓存')

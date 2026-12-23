@@ -19,10 +19,9 @@
       "migrations_dir": "migrations"
     }
   ],
-  // R2 图片存储：在 Cloudflare 控制台启用 R2 并执行 `npx wrangler r2 bucket create nxz-blog-shop-images` 后取消注释
-  // "r2_buckets": [
-  //   { "binding": "IMAGES", "bucket_name": "nxz-blog-shop-images" }
-  // ],
+  "r2_buckets": [
+    { "binding": "IMAGES", "bucket_name": "nxz-blog-shop-images" }
+  ],
   "observability": {
     "enabled": true
   }

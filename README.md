@@ -133,15 +133,15 @@ npx wrangler d1 migrations apply nxz-blog-shop --remote
 # 4. 设置初始化密钥（/setup 页面用它创建管理员）
 npx wrangler secret put SETUP_KEY
 
-# 5. （可选）R2 图片上传：先到 Cloudflare 控制台 Storage & Databases → R2 开通 R2
+# 5. R2 图片上传：需先在 Cloudflare 控制台 Storage & Databases → R2 开通 R2
 npx wrangler r2 bucket create nxz-blog-shop-images
-# 然后取消 wrangler.jsonc 中 r2_buckets 段的注释（绑定名 IMAGES）
+# wrangler.jsonc 已内置 r2_buckets 绑定（绑定名 IMAGES，桶 nxz-blog-shop-images）
 
 # 6. 部署
 npx wrangler deploy
 ```
 
-> 未绑定 R2 时系统照常运行，只是后台上传按钮会提示未启用；封面仍可填写外部图片链接。
+> 线上已启用 R2（`nxz-blog-shop-images`）；本地 `npm test` 用内存 R2 stub 跑同一份上传/读取逻辑。若某环境未绑定 R2，系统照常运行，只是上传会提示未启用，封面仍可填写外部图片链接。
 > 上传限制：JPG / PNG / WebP / GIF / AVIF，单张 ≤ 5MB，存储键为 `img/YYYY/MM/<随机>.<扩展名>`。
 
 随后打开 `https://<worker地址>/setup` 输入 `SETUP_KEY` 创建管理员 → 登录 → 后台配置站点设置、上架商品、导入卡密、生成兑换码。

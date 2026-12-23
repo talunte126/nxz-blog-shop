@@ -119,7 +119,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     } catch (e) {
       return c.json({ ok: false, error: `上传到 R2 失败：${e instanceof Error ? e.message : String(e)}` }, 500)
     }
-    return c.json({ ok: true, url: `/img/${key}`, key, size: blob.size, type: mime })
+    return c.json({ ok: true, url: `/${key}`, key, size: blob.size, type: mime })
   })
 
   // ---------- Dashboard ----------
