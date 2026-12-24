@@ -13,6 +13,13 @@ export interface Env {
   NOTIFY_EMAIL?: string
   MAIL_FROM?: string
   NOTIFY_WEBHOOK?: string
+  /** SMTP 发信（后台未填写时回退到这些环境变量） */
+  MAIL_PROVIDER?: string
+  SMTP_HOST?: string
+  SMTP_PORT?: string
+  SMTP_SECURE?: string
+  SMTP_USER?: string
+  SMTP_PASS?: string
   TURNSTILE_SECRET?: string
   TURNSTILE_SITE_KEY?: string
 }
@@ -189,11 +196,23 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   invitee_reward: '10',
   low_stock_threshold: '3',
   backup_keep_days: '7',
-  // 邮件服务（后台「站点设置 → 邮件服务」可改；留空时回退到 Worker 环境变量 RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK）
+  // 邮件服务（后台「站点设置 → 邮件服务」可改；留空时回退到 Worker 环境变量）
+  // Resend：RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK；SMTP：SMTP_HOST / SMTP_PORT / SMTP_SECURE / SMTP_USER / SMTP_PASS
+  mail_provider: 'resend',  // resend | smtp（所选方式未填完整时自动尝试另一种）
   mail_resend_key: '',
+  smtp_host: '',
+  smtp_port: '465',
+  smtp_secure: 'tls',       // tls = 465 隐式 TLS | starttls = 587 STARTTLS | plain = 不加密（仅本机/内网调试）
+  smtp_user: '',
+  smtp_pass: '',
   mail_from: '',
   notify_email: '',
   notify_webhook: '',
+  // 邮箱验证码（仅在邮件服务可用时生效；未配置邮件服务时自动跳过，避免把用户锁在门外）
+  code_register: '0',       // 1 = 注册时必须填写邮箱验证码
+  code_login: '0',          // 1 = 密码正确后还需邮箱验证码（已开启 TOTP 两步验证的账号仍走 TOTP）
+  forgot_mode: 'code',      // code = 找回密码输验证码 | link = 发送重置链接
+  code_ttl_minutes: '10',   // 验证码有效期（5–30 分钟）
   about_text:
     '逆行者AI 是一个个人技术博客与积分商城：记录 AI 应用、独立开发与 Cloudflare 全家桶的实战经验，同时用积分兑换精选数字好物。\n\n积分通过兑换码获得，不接入在线支付；兑换码可在个人中心兑换为积分，再用于兑换商品。',
   shipping_text:

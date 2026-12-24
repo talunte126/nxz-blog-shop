@@ -166,6 +166,8 @@ export async function bundleApp() {
     target: 'node20',
     outfile,
     tsconfig: join(ROOT, 'tsconfig.json'),
+    // The Worker uses `cloudflare:sockets` for SMTP; Node needs a net/tls-backed shim (see scripts/sockets-node.mjs).
+    alias: { 'cloudflare:sockets': join(ROOT, 'scripts', 'sockets-node.mjs') },
     logLevel: 'error',
   })
   const mod = await import(pathToFileURL(outfile).href + `?t=${Date.now()}`)

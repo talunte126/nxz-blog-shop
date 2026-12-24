@@ -26,9 +26,11 @@ import { checkCoupon, purchaseProduct, redeemPointsCode } from '../lib/shop'
 import {
   audit,
   bumpCacheVersion,
+  clearEmailCodes,
   clientIp,
   consumeAuthToken,
   createAuthToken,
+  createEmailCode,
   notifyAdmin,
   overLimit,
   peekAuthToken,
@@ -37,7 +39,9 @@ import {
   recordAttempt,
   clearAttempts,
   mailConfig,
+  sendEmailCodeMail,
   sendMailNow,
+  verifyEmailCode,
   verifyTurnstile,
   visitorHash,
   deleteKeys,
@@ -55,6 +59,23 @@ const AUTH_ERRORS: Record<string, { msg: string; fields: Array<'email' | 'passwo
   captcha: { msg: '人机验证未通过，请重新验证后再试。', fields: [] },
   twofa: { msg: '两步验证码不正确或已过期，请重新输入。', fields: [] },
   token: { msg: '链接无效或已过期，请重新发起。', fields: [] },
+  bad_code: { msg: '验证码不正确或已过期，请重新获取。', fields: [] },
+  code_rate: { msg: '验证码发送过于频繁，请稍后再试。', fields: [] },
+}
+
+/** 6 位邮箱验证码有效期（后台可设 5–30 分钟，默认 10）。 */
+function codeTtl(settings: Record<string, string>): { ms: number; minutes: number } {
+  const minutes = Math.min(30, Math.max(5, toInt(settings.code_ttl_minutes, 10) || 10))
+  return { ms: minutes * 60 * 1000, minutes }
+}
+
+/** 页面展示用：隐藏邮箱中间部分，例如 user@test.com → u***@test.com。 */
+function maskEmail(email: string): string {
+  const at = email.indexOf('@')
+  if (at <= 0) return email
+  const name = email.slice(0, at)
+  const domain = email.slice(at + 1)
+  return `${name.slice(0, 1)}${name.length > 2 ? '***' : '*'}@${domain}`
 }
 
 function authNotice(query: (k: string) => string | undefined): {
@@ -68,6 +89,7 @@ function authNotice(query: (k: string) => string | undefined): {
 }
 
 const TWOFA_COOKIE = 'nxz_2fa'
+const EMAIL_CODE_COOKIE = 'nxz_ec'
 const PAGE_SIZE = 9
 const SEARCH_PAGE_SIZE = 20
 
@@ -1307,11 +1329,16 @@ ${items}
   // ---------- Auth ----------
   app.get('/register', async (c) => {
     if (c.get('user')) return c.redirect('/me')
-    const settings = await getSettings(c.env.DB)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const cfg = await mailConfig(c.env)
     const next = safeNext(c.req.query('next'))
     const ref = (c.req.query('ref') || c.req.query('invite') || '').trim().toUpperCase().slice(0, 12)
+    const email = str(c.req.query('email')).trim().toLowerCase().slice(0, 120)
     const { ok, err, invalid } = authNotice((k) => c.req.query(k))
     const inviteeReward = Math.max(0, Number.parseInt(settings.invitee_reward || '0', 10) || 0)
+    const codeOn = settings.code_register === '1' && cfg.ready
+    const ttl = codeTtl(settings)
     return c.html(
       <Layout nonce={c.get('nonce')} title="注册" settings={settings} user={null} active="register" ok={ok} err={err}>
         <div class="auth-box">
@@ -1321,7 +1348,7 @@ ${items}
             <input type="hidden" name="next" value={next} />
             <label>
               邮箱
-              <input type="email" name="email" required placeholder="you@example.com" autocomplete="email" aria-invalid={invalid.includes('email') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
+              <input type="email" name="email" value={email} required placeholder="you@example.com" autocomplete="email" aria-invalid={invalid.includes('email') ? 'true' : undefined} aria-describedby={err ? 'form-error' : undefined} />
             </label>
             <label>
               昵称（可选）
@@ -1335,8 +1362,18 @@ ${items}
               邀请码（选填{inviteeReward > 0 ? `，填写可得 ${inviteeReward} 积分` : ''}）
               <input type="text" name="ref" value={ref} maxlength={12} placeholder="好友的邀请码" autocomplete="off" autocapitalize="characters" spellcheck={false} />
             </label>
+            {codeOn ? (
+              <div class="field">
+                <label for="reg-code">邮箱验证码</label>
+                <div class="code-row">
+                  <input id="reg-code" type="text" name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength={6} placeholder="6 位数字" autocomplete="one-time-code" spellcheck={false} />
+                  <button class="btn ghost" type="submit" formaction="/register/code" formmethod="post" formnovalidate>发送验证码</button>
+                </div>
+                <span class="hint">点击「发送验证码」后 6 位验证码会发到上面的邮箱，{ttl.minutes} 分钟内有效；未收到可检查垃圾箱或稍后重发。</span>
+              </div>
+            ) : null}
             <TurnstileBox env={c.env} />
-            <button class="btn btn-lg" type="submit">注册</button>
+            <button class="btn btn-lg" type="submit">{codeOn ? '验证并注册' : '注册'}</button>
           </form>
           <p class="muted small">
             已有账号？<a href={`/login?next=${encodeURIComponent(next)}`}>去登录</a>
@@ -1344,6 +1381,36 @@ ${items}
         </div>
       </Layout>,
     )
+  })
+
+  app.post('/register/code', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const form = await c.req.parseBody()
+    const email = str(form.email).trim().toLowerCase()
+    const next = safeNext(str(form.next))
+    const refRaw = (str(form.ref).trim() || str(c.req.query('ref')).trim()).toUpperCase().slice(0, 12)
+    const back = `/register?next=${encodeURIComponent(next)}${refRaw ? `&ref=${encodeURIComponent(refRaw)}` : ''}${email ? `&email=${encodeURIComponent(email)}` : ''}`
+    const ip = clientIp(c)
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg(back, 'err', 'bad_email'))
+    if (settings.code_register !== '1') return c.redirect(withMsg(back, 'err', '当前未开启注册邮箱验证，直接填写信息注册即可。'))
+    const cfg = await mailConfig(c.env)
+    if (!cfg.ready) return c.redirect(withMsg(back, 'err', '邮件服务尚未配置，无法发送验证码；可直接注册或联系站长。'))
+    if (await overLimit(db, `regcode:${ip}`, 10, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+    if (await overLimit(db, `regcode:${email}`, 5, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+    if (await overLimit(db, `regcode-cd:${email}`, 1, 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+    const exists = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first()
+    if (exists) return c.redirect(withMsg(back, 'err', 'email_exists'))
+    await recordAttempt(db, `regcode:${ip}`)
+    await recordAttempt(db, `regcode:${email}`)
+    await recordAttempt(db, `regcode-cd:${email}`)
+    const { ms, minutes } = codeTtl(settings)
+    const code = await createEmailCode(db, email, 'register', null, ms)
+    const r = await sendEmailCodeMail(c.env, cfg, email, 'register', code, minutes, settings.site_name || '逆行者AI')
+    await audit(db, null, 'email_code_send', `register:${email}`, r.ok ? 'ok' : r.error, ip)
+    if (!r.ok) return c.redirect(withMsg(back, 'err', `验证码发送失败：${r.error}`))
+    return c.redirect(withMsg(back, 'ok', `验证码已发送到 ${email}，${minutes} 分钟内有效。`))
   })
 
   app.post('/register', async (c) => {
@@ -1373,6 +1440,17 @@ ${items}
     }
     const exists = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first()
     if (exists) return c.redirect(withMsg(back, 'err', 'email_exists'))
+    const cfg = await mailConfig(c.env)
+    const codeOn = settings.code_register === '1' && cfg.ready
+    if (codeOn) {
+      const code = str(form.code).trim()
+      const check = code ? await verifyEmailCode(db, email, 'register', code) : 'invalid'
+      if (check !== 'ok') {
+        await recordAttempt(db, `register:${ip}`)
+        const msg = !code ? '请填写邮箱验证码。' : check === 'expired' ? '验证码已过期或尝试次数过多，请重新获取。' : '验证码不正确，请检查后重试或重新获取。'
+        return c.redirect(withMsg(back, 'err', msg))
+      }
+    }
     const countRow = await db.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>()
     const role = (countRow?.n ?? 0) === 0 ? 'admin' : 'user'
     const hash = await hashPassword(password)
@@ -1389,6 +1467,7 @@ ${items}
       .bind(email, hash, nickname || email.split('@')[0], role, inviteeReward, inviteCode, inviter?.id ?? null, now, now)
       .first<{ id: number }>()
     if (!created) return c.redirect(withMsg(back, 'err', 'register_failed'))
+    if (codeOn) await clearEmailCodes(db, email, 'register')
 
     if (inviter) {
       if (inviteeReward > 0) {
@@ -1462,6 +1541,23 @@ ${items}
       return c.redirect(withMsg(back, 'err', 'credentials'))
     }
     await clearLoginFailures(db, attemptKey)
+    const settings = await getSettings(db)
+    const cfg = await mailConfig(c.env)
+    if (settings.code_login === '1' && cfg.ready && !user.totp_enabled) {
+      if (await overLimit(db, `logincode:${user.id}`, 5, 15 * 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+      if (await overLimit(db, `logincode-cd:${user.id}`, 1, 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+      await recordAttempt(db, `logincode:${user.id}`)
+      await recordAttempt(db, `logincode-cd:${user.id}`)
+      const { ms, minutes } = codeTtl(settings)
+      const code = await createEmailCode(db, user.email, 'login', user.id, ms)
+      const mail = await sendEmailCodeMail(c.env, cfg, user.email, 'login', code, minutes, settings.site_name || '逆行者AI')
+      await audit(db, user, 'email_code_send', `login:${user.id}`, mail.ok ? 'ok' : mail.error, ip)
+      if (!mail.ok) return c.redirect(withMsg(back, 'err', `验证码邮件发送失败：${mail.error}`))
+      const raw = await createAuthToken(db, user.id, 'email2fa', 10 * 60 * 1000)
+      const secure = new URL(c.req.url).protocol === 'https:'
+      setCookie(c, EMAIL_CODE_COOKIE, raw, { httpOnly: true, sameSite: 'Lax', secure, path: '/', maxAge: 600 })
+      return c.redirect(`/login/email-code?next=${encodeURIComponent(next)}`)
+    }
     if (user.totp_enabled) {
       const raw = await createAuthToken(db, user.id, 'twofa', 10 * 60 * 1000)
       const secure = new URL(c.req.url).protocol === 'https:'
@@ -1472,6 +1568,116 @@ ${items}
     const session = await createSession(db, user.id, c.req.header('user-agent') || '')
     setSessionCookie(c, session.token, 30 * 24 * 3600)
     return c.redirect(next === '/' ? (user.role === 'admin' ? '/admin' : '/me') : next)
+  })
+
+  app.get('/login/email-code', async (c) => {
+    if (c.get('user')) return c.redirect('/me')
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const token = getCookie(c, EMAIL_CODE_COOKIE) || ''
+    const row = token ? await peekAuthToken(db, 'email2fa', token) : null
+    if (!row) {
+      if (token) deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    const user = await db.prepare('SELECT id, email FROM users WHERE id = ?').bind(row.user_id).first<{ id: number; email: string }>()
+    if (!user) {
+      deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    const next = safeNext(c.req.query('next'))
+    const { ok, err } = authNotice((k) => c.req.query(k))
+    const ttl = codeTtl(settings)
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="邮箱验证码" settings={settings} user={null} active="login" ok={ok} err={err}>
+        <div class="auth-box">
+          <h1>邮箱验证码</h1>
+          <p class="muted">为保护账号安全，请输入发送到 <strong>{maskEmail(user.email)}</strong> 的 6 位验证码，{ttl.minutes} 分钟内有效。</p>
+          <form method="post" action={`/login/email-code?next=${encodeURIComponent(next)}`} class="form">
+            <input type="hidden" name="next" value={next} />
+            <label>
+              邮箱验证码
+              <input type="text" name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength={6} autocomplete="one-time-code" placeholder="6 位数字" spellcheck={false} />
+            </label>
+            <button class="btn btn-lg" type="submit">验证并登录</button>
+            <button class="btn ghost" type="submit" formaction="/login/email-code/resend" formmethod="post" formnovalidate>重新发送验证码</button>
+          </form>
+          <p class="muted small">
+            <a href="/login">← 返回登录</a>
+          </p>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/login/email-code', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const next = safeNext(str(form.next) || c.req.query('next'))
+    const token = getCookie(c, EMAIL_CODE_COOKIE) || ''
+    const back = `/login/email-code?next=${encodeURIComponent(next)}`
+    const row = token ? await peekAuthToken(db, 'email2fa', token) : null
+    if (!row) {
+      if (token) deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    const ip = clientIp(c)
+    if (await overLimit(db, `emailcode:${row.user_id}`, 10, 15 * 60 * 1000)) return c.redirect(withMsg('/login', 'err', 'code_rate'))
+    const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(row.user_id).first<User>()
+    if (!user) {
+      deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    const cfg = await mailConfig(c.env)
+    if (cfg.ready) {
+      const check = await verifyEmailCode(db, user.email, 'login', str(form.code))
+      if (check !== 'ok') {
+        await recordAttempt(db, `emailcode:${user.id}`)
+        return c.redirect(withMsg(back, 'err', check === 'expired' ? '验证码已过期或尝试次数过多，请重新发送。' : '验证码不正确，请检查后重试。'))
+      }
+    }
+    const consumed = await consumeAuthToken(db, 'email2fa', token)
+    if (!consumed) return c.redirect(withMsg('/login', 'err', 'token'))
+    deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+    await clearAttempts(db, `emailcode:${user.id}`)
+    await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').bind(nowIso(), user.id).run()
+    await audit(db, user, 'login_email_code', `user:${user.id}`, '', ip)
+    const session = await createSession(db, user.id, c.req.header('user-agent') || '')
+    setSessionCookie(c, session.token, 30 * 24 * 3600)
+    return c.redirect(next === '/' ? (user.role === 'admin' ? '/admin' : '/me') : next)
+  })
+
+  app.post('/login/email-code/resend', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const form = await c.req.parseBody()
+    const next = safeNext(str(form.next) || c.req.query('next'))
+    const back = `/login/email-code?next=${encodeURIComponent(next)}`
+    const token = getCookie(c, EMAIL_CODE_COOKIE) || ''
+    const row = token ? await peekAuthToken(db, 'email2fa', token) : null
+    if (!row) {
+      if (token) deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    const cfg = await mailConfig(c.env)
+    if (!cfg.ready) return c.redirect(withMsg(back, 'err', '邮件服务尚未配置，暂时无法发送验证码。'))
+    if (await overLimit(db, `logincode:${row.user_id}`, 5, 15 * 60 * 1000)) return c.redirect(withMsg('/login', 'err', 'code_rate'))
+    if (await overLimit(db, `logincode-cd:${row.user_id}`, 1, 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+    const user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(row.user_id).first<User>()
+    if (!user) {
+      deleteCookie(c, EMAIL_CODE_COOKIE, { path: '/' })
+      return c.redirect(withMsg('/login', 'err', 'token'))
+    }
+    await recordAttempt(db, `logincode:${user.id}`)
+    await recordAttempt(db, `logincode-cd:${user.id}`)
+    const { ms, minutes } = codeTtl(settings)
+    const code = await createEmailCode(db, user.email, 'login', user.id, ms)
+    const r = await sendEmailCodeMail(c.env, cfg, user.email, 'login', code, minutes, settings.site_name || '逆行者AI')
+    await audit(db, user, 'email_code_send', `login:${user.id}`, r.ok ? 'ok' : r.error, clientIp(c))
+    if (!r.ok) return c.redirect(withMsg(back, 'err', `验证码发送失败：${r.error}`))
+    return c.redirect(withMsg(back, 'ok', `新的验证码已发送到 ${maskEmail(user.email)}，${minutes} 分钟内有效。`))
   })
 
   app.get('/login/2fa', async (c) => {
@@ -1565,21 +1771,36 @@ ${items}
     const settings = await getSettings(c.env.DB)
     const mail = await mailConfig(c.env)
     const { ok, err } = authNotice((k) => c.req.query(k))
+    const email = str(c.req.query('email')).trim().toLowerCase().slice(0, 120)
+    const codeMode = settings.forgot_mode !== 'link'
+    const ttl = codeTtl(settings)
     return c.html(
       <Layout nonce={c.get('nonce')} title="找回密码" settings={settings} user={null} active="login" ok={ok} err={err}>
         <div class="auth-box">
           <h1>找回密码</h1>
-          {mail.key ? (
-            <p class="muted">输入注册邮箱，我们会发送一封包含重置链接的邮件，链接 30 分钟内有效。</p>
+          {!mail.ready ? (
+            <p class="notice-warn" role="status">站点尚未配置邮件服务（Resend 或 SMTP），自助找回暂不可用。请联系站长在后台「用户」里为你生成一次性重置链接。</p>
+          ) : codeMode ? (
+            <p class="muted">输入注册邮箱获取 6 位验证码，验证通过后即可设置新密码（验证码 {ttl.minutes} 分钟内有效）。</p>
           ) : (
-            <p class="notice-warn" role="status">站点尚未配置邮件服务，自助找回暂不可用。请联系站长在后台「用户」里为你生成一次性重置链接。</p>
+            <p class="muted">输入注册邮箱，我们会发送一封包含重置链接的邮件，链接 30 分钟内有效。</p>
           )}
           <form method="post" action="/forgot" class="form">
             <label>
               邮箱
-              <input type="email" name="email" required autocomplete="email" placeholder="you@example.com" />
+              <input type="email" name="email" value={email} required autocomplete="email" placeholder="you@example.com" />
             </label>
-            <button class="btn btn-lg" type="submit">发送重置链接</button>
+            {mail.ready && codeMode ? (
+              <div class="field">
+                <label for="forgot-code">邮箱验证码</label>
+                <div class="code-row">
+                  <input id="forgot-code" type="text" name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength={6} placeholder="6 位数字" autocomplete="one-time-code" spellcheck={false} />
+                  <button class="btn ghost" type="submit" formaction="/forgot/code" formmethod="post" formnovalidate>发送验证码</button>
+                </div>
+                <span class="hint">点击「发送验证码」后 6 位验证码会发到上面的邮箱；没收到可检查垃圾箱，60 秒后可重发。</span>
+              </div>
+            ) : null}
+            <button class="btn btn-lg" type="submit">{mail.ready && codeMode ? '验证并重置密码' : '发送重置链接'}</button>
           </form>
           <p class="muted small">
             没收到邮件？如果站点尚未配置邮件服务，请联系站长在后台「用户」里为你生成重置链接。<a href="/login">← 返回登录</a>
@@ -1589,20 +1810,72 @@ ${items}
     )
   })
 
-  app.post('/forgot', async (c) => {
+  app.post('/forgot/code', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
+    const settings = await getSettings(db)
     const form = await c.req.parseBody()
     const email = str(form.email).trim().toLowerCase()
     const ip = clientIp(c)
+    const back = `/forgot${email ? `?email=${encodeURIComponent(email)}` : ''}`
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg(back, 'err', 'bad_email'))
+    const cfg = await mailConfig(c.env)
+    if (!cfg.ready) return c.redirect(withMsg('/forgot', 'err', '邮件服务尚未配置，暂时无法发送验证码；请联系站长在后台「用户」里为你生成重置链接。'))
+    if (settings.forgot_mode === 'link') return c.redirect(withMsg(back, 'err', '当前找回密码方式为「重置链接」，请直接点击发送重置链接。'))
+    if (await overLimit(db, `forgot:${ip}`, 10, 15 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
+    if (await overLimit(db, `forgot-cd:${email}`, 1, 60 * 1000)) return c.redirect(withMsg(back, 'err', 'code_rate'))
+    await recordAttempt(db, `forgot:${ip}`)
+    await recordAttempt(db, `forgot-cd:${email}`)
+    const user = await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>()
+    const { ms, minutes } = codeTtl(settings)
+    if (user) {
+      const code = await createEmailCode(db, email, 'reset', user.id, ms)
+      const r = await sendEmailCodeMail(c.env, cfg, email, 'reset', code, minutes, settings.site_name || '逆行者AI')
+      await audit(db, user, 'email_code_send', `reset:${user.id}`, r.ok ? 'ok' : r.error, ip)
+      if (!r.ok) return c.redirect(withMsg(back, 'err', `验证码发送失败：${r.error}`))
+    } else {
+      await audit(db, null, 'email_code_send', `reset:${email}`, 'skipped: unknown email', ip)
+    }
+    // 无论邮箱是否存在都给出相同提示（防枚举）
+    return c.redirect(withMsg(back, 'ok', `如果该邮箱已注册，我们已发送 6 位验证码，请查收邮件（${minutes} 分钟内有效）。`))
+  })
+
+  app.post('/forgot', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const form = await c.req.parseBody()
+    const email = str(form.email).trim().toLowerCase()
+    const ip = clientIp(c)
+    const cfg = await mailConfig(c.env)
+    // 邮件服务未配置时，自助找回发不出邮件：直接告知（与邮箱是否注册无关，不泄露账号是否存在）
+    if (!cfg.ready) return c.redirect(withMsg('/forgot', 'err', '邮件服务尚未配置，暂时无法自助找回密码；请联系站长在后台「用户」里为你生成重置链接。'))
+    const codeMode = settings.forgot_mode !== 'link'
+    const back = `/forgot${email ? `?email=${encodeURIComponent(email)}` : ''}`
+    if (codeMode) {
+      // 邮箱验证码模式：校验通过后一次性换取 15 分钟重置令牌，再跳到 /reset 设置新密码
+      if (await overLimit(db, `forgotverify:${ip}`, 10, 15 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
+      await recordAttempt(db, `forgotverify:${ip}`)
+      const user = email ? await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>() : null
+      const code = str(form.code).trim()
+      if (!user) return c.redirect(withMsg(back, 'err', 'bad_code'))
+      if (await overLimit(db, `forgotverify:${user.id}`, 10, 15 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
+      if (!code) return c.redirect(withMsg(back, 'err', '请填写邮箱验证码。'))
+      const check = await verifyEmailCode(db, email, 'reset', code)
+      if (check !== 'ok') {
+        await recordAttempt(db, `forgotverify:${user.id}`)
+        if (check === 'expired') return c.redirect(withMsg(back, 'err', '验证码已过期或尝试次数过多，请重新获取。'))
+        return c.redirect(withMsg(back, 'err', 'bad_code'))
+      }
+      await clearAttempts(db, `forgotverify:${user.id}`)
+      const raw = await createAuthToken(db, user.id, 'reset', 15 * 60 * 1000)
+      await audit(db, user, 'password_reset_code', `user:${user.id}`, 'email code verified', ip)
+      return c.redirect(`/reset?token=${encodeURIComponent(raw)}`)
+    }
     if (await overLimit(db, `forgot:${ip}`, 5, 15 * 60 * 1000)) return c.redirect(withMsg('/forgot', 'err', '操作过于频繁，请稍后再试。'))
     await recordAttempt(db, `forgot:${ip}`)
-    // 邮件服务未配置时，自助找回发不出邮件：直接告知（与邮箱是否注册无关，不泄露账号是否存在）
-    const cfg = await mailConfig(c.env)
-    if (!cfg.key) return c.redirect(withMsg('/forgot', 'err', '邮件服务尚未配置，暂时无法自助找回密码；请联系站长在后台「用户」里为你生成重置链接。'))
     const user = email ? await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>() : null
     if (user) {
-      const settings = await getSettings(db)
       const raw = await createAuthToken(db, user.id, 'reset', 30 * 60 * 1000)
       const origin = new URL(c.req.url).origin
       const link = `${origin}/reset?token=${encodeURIComponent(raw)}`

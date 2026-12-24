@@ -3,8 +3,18 @@ SETUP_KEY=local-dev-setup-key-change-me
 SITE_URL=http://127.0.0.1:8787
 # Optional: static bearer token for MCP (in addition to keys created in admin).
 # MCP_API_KEY=nxz_xxx
-# Optional: email (Resend). Can also be configured in admin → 站点设置 → 邮件服务 (takes priority over env).
+# Optional: email. Can also be configured in admin → 站点设置 → 邮件服务 (takes priority over env).
+# Provider: resend | smtp (auto-falls back to the other one when the selected one is incomplete)
+# MAIL_PROVIDER=resend
+# --- Resend ---
 # RESEND_API_KEY=re_xxxxxxxxxxxx
+# --- SMTP (QQ / 163 / enterprise mailbox; port 25 is blocked on Workers, use 465 tls or 587 starttls) ---
+# SMTP_HOST=smtp.qq.com
+# SMTP_PORT=465
+# SMTP_SECURE=tls
+# SMTP_USER=you@qq.com
+# SMTP_PASS=your-smtp-auth-code
+# --- shared ---
 # MAIL_FROM=逆行者AI <noreply@your-domain>
 # NOTIFY_EMAIL=you@example.com
 # NOTIFY_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx

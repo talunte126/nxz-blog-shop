@@ -46,12 +46,12 @@
 
 **账户与后台**
 - 邮箱 + 密码注册登录（PBKDF2-SHA256 10 万次、会话 Cookie HttpOnly/SameSite=Lax、登录失败限流）
-- 两步验证（TOTP，兼容常见验证器）+ 8 个一次性恢复码；找回密码：访客自助发邮件重置（30 分钟一次性链接，未配置邮件服务时提示联系站长），或管理员在「用户」里生成一次性重置链接（60 分钟，页面直接给出链接）传给用户
+- 两步验证（TOTP，兼容常见验证器）+ 8 个一次性恢复码；邮箱验证码（6 位数字，仅存 SHA-256 哈希，默认 10 分钟有效、最多尝试 5 次）：可在后台开启「注册时验证邮箱」「登录时邮箱二步验证（已开 TOTP 的账号仍走身份验证器）」；找回密码支持「邮箱验证码」或「一次性重置链接（30 分钟）」两种方式（未配置邮件服务时提示联系站长），管理员也可在「用户」里生成一次性重置链接（60 分钟）传给用户
 - 退出所有设备、修改密码（需验证当前密码）、批量操作限流
 - 首个注册用户自动成为管理员，或用 `SETUP_KEY` 在 `/setup` 初始化
 - 后台：概览统计、文章（含定时/修订/预览）、分类、商品、图片（alt/尺寸元数据）、卡密、兑换码、订单、用户（手动调积分/2FA 状态/生成重置链接）、评论审核、优惠券、MCP 密钥（读写 scope / 调用日志）、审计日志、站点设置、数据与运维（手动备份/维护任务/孤儿图清理/数据导出）
-- 站点设置（分组表单，保存即生效）：基础信息与 Logo 字标、首页/商城文案、顶部公告、主题外观（含文章列表版面）、邮件服务、页脚与 SEO
-- 邮件服务（后台「站点设置 → 邮件服务」）：填 Resend API Key、发件人、管理员通知邮箱、通知 Webhook 即可发信（找回密码 / 订单补发 / 到货提醒 / 新订单与低库存提醒），带「发送测试邮件」按钮即时校验；Key 保存后不回显、留空保持原值、可勾选清除；全部留空时回退到 Worker 环境变量 `RESEND_API_KEY` / `MAIL_FROM` / `NOTIFY_EMAIL` / `NOTIFY_WEBHOOK`；「数据与运维」页展示邮件服务配置状态（Webhook 密钥脱敏）
+- 站点设置（分组表单，保存即生效）：基础信息与 Logo 字标、首页/商城文案、顶部公告、主题外观（含文章列表版面）、邮件服务、邮箱验证码、页脚与 SEO
+- 邮件服务（后台「站点设置 → 邮件服务」）：发信方式可选 **Resend（API Key）** 或 **SMTP（QQ / 163 / 企业邮箱等，465 SSL/TLS 或 587 STARTTLS，授权码登录，内置原生 SMTP 客户端：AUTH PLAIN/LOGIN、UTF-8 主题正文、超时与 1 次网络重试；Cloudflare Workers 出站 25 端口不可用）**，另填发件人、管理员通知邮箱、通知 Webhook 即可发信（验证码 / 找回密码 / 订单补发 / 到货提醒 / 新订单与低库存提醒）；带「发送测试邮件」按钮即时校验并原样回显失败原因（如 SMTP 535 授权码错误）；Key 与授权码保存后不回显、留空保持原值、可勾选清除；全部留空时回退到 Worker 环境变量 `RESEND_API_KEY` / `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` / `SMTP_USER` / `SMTP_PASS` / `MAIL_FROM` / `NOTIFY_EMAIL` / `NOTIFY_WEBHOOK`；「数据与运维」页展示发信方式、发件人、SMTP 主机端口与账号（不泄露 Key / 授权码，Webhook 密钥脱敏）
 - 主题外观：默认主题（浅色 / 深色 / 跟随系统）、5 套强调色、标准/宽屏布局、文章列表版面（A 对齐三列 / C 头条大图）；访客可在导航栏一键切换深浅色
 - SEO：canonical、Open Graph / Twitter Card、description/keywords 元信息、RSS、sitemap
 - 视觉与可访问性：自托管字体（Bricolage Grotesque / JetBrains Mono，`public/fonts`，无外部字体请求）、暗色主题、响应式（手机导航横向滚动）、跳转到正文链接、`prefers-reduced-motion` 降级
@@ -92,7 +92,7 @@ MCP 客户端配置示例（Cursor / Claude 等支持远程 HTTP MCP 的客户�
 - Cloudflare Workers（静态资源 + API 同一个 Worker）+ D1（SQLite）+ R2（图片）
 - `marked` 渲染 Markdown
 - 无前端构建步骤，CSS/JS/字体在 `public/` 下直接由 Workers Assets 托管
-- Cron Trigger（每小时）：定时发布文章、清理过期会话/令牌/日志、每日备份数据库与内容到 R2、孤儿图清理、优惠券临期提醒、到货提醒邮件
+- Cron Trigger（每小时）：定时发布文章、清理过期会话/令牌/验证码/日志、每日备份数据库与内容到 R2、孤儿图清理、优惠券临期提醒、到货提醒邮件
 
 ## 目录结构
 
@@ -105,7 +105,8 @@ src/
     layout.tsx       公共布局（头部/公告/页脚）
     markdown.ts      Markdown 渲染
     shop.ts          兑换码核销、积分兑换（原子操作）、库存同步
-    ops.ts           审计日志、限流、一次性令牌、缓存版本、图片尺寸解析、邮件
+    ops.ts           审计日志、限流、一次性令牌、邮箱验证码、缓存版本、图片尺寸解析、邮件
+    smtp.ts          原生 SMTP 客户端（cloudflare:sockets：465 TLS / 587 STARTTLS / AUTH PLAIN·LOGIN，Node 预览走 scripts/sockets-node.mjs）
     totp.ts          TOTP 两步验证、恢复码
     highlight.ts     代码块语法高亮
   routes/
@@ -118,7 +119,7 @@ public/                    样式、脚本、图标、自托管字体（fonts/�
 scripts/
   node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets：_headers 缓存头 + br/gzip 压缩）
   stamp-assets.mjs   给 style.css / app.js 生成带内容哈希的副本到 public/assets/ 并写入 src/lib/asset-version.ts
-  test-flow.mjs      端到端流程测试（325 项断言）
+  test-flow.mjs      端到端流程测试（370 项断言，含本地假 SMTP 服务器）
   publish/           本地发布工具：封面渲染自检 + WebP 压缩 + 上传 R2 + MCP 发布 + 吊销密钥 + 线上验收（见 scripts/publish/README.md）
 ```
 

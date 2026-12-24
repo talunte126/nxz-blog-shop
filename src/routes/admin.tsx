@@ -1552,7 +1552,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!order) return c.notFound()
     if (!order.email) return c.redirect(withMsg(back, 'err', '订单用户没有邮箱，无法补发'))
     const cfg = await mailConfig(c.env)
-    if (!cfg.key) return c.redirect(withMsg(back, 'err', '未配置邮件服务，无法补发；请先到「站点设置 → 邮件服务」填写 Resend API Key，或直接展开交付内容复制给用户'))
+    if (!cfg.ready) return c.redirect(withMsg(back, 'err', '未配置邮件服务，无法补发；请先到「站点设置 → 邮件服务」配置发信方式（Resend 或 SMTP），或直接展开交付内容复制给用户'))
     const settings = await getSettings(db)
     const site = settings.site_name || '逆行者AI'
     const siteUrl = settings.site_url || new URL(c.req.url).origin
@@ -2238,20 +2238,26 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <section class="adm-card" id="mail">
             <div class="adm-card-head">
               <h2>邮件服务</h2>
-              {mail.key ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
+              {mail.ready ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
             </div>
             <p class="muted small">
-              用于找回密码（自助邮件重置）、订单补发、到货提醒与管理员通知（新订单 / 低库存 / 兑换码临期）。
+              用于验证码（注册 / 登录 / 找回密码）、订单补发、到货提醒与管理员通知（新订单 / 低库存 / 兑换码临期）。
             </p>
-            {mail.key ? (
+            {mail.ready ? (
               <ul class="kv-list">
+                <li><span class="muted">发信方式</span><code>{mail.providerLabel}</code></li>
+                {mail.provider === 'smtp' ? (
+                  <li><span class="muted">SMTP 服务器</span><code>{mail.smtp.host}:{mail.smtp.port}</code> <span class="muted small">（{mail.smtp.secure === 'tls' ? 'SSL/TLS' : mail.smtp.secure === 'starttls' ? 'STARTTLS' : '不加密'} · 账号 {mail.smtp.user || '未设置'}）</span></li>
+                ) : (
+                  <li><span class="muted">Resend API Key</span><code>{mail.key ? `${mail.key.slice(0, 6)}…${mail.key.slice(-4)}` : '未设置'}</code></li>
+                )}
                 <li><span class="muted">发件人</span><code>{mail.from}</code></li>
                 <li><span class="muted">管理员通知邮箱</span>{mail.notify ? <code>{mail.notify}</code> : <span class="muted">未设置（不发提醒邮件）</span>}</li>
                 <li><span class="muted">通知 Webhook</span>{mail.webhook ? <code>{mail.webhook.replace(/([?&](?:key|access_token|token|sign)=)[^&]+/i, '$1***')}</code> : <span class="muted">未设置</span>}</li>
                 <li><span class="muted">配置来源</span>{mail.source === 'settings' ? '后台设置（站点设置 → 邮件服务）' : 'Worker 环境变量'}</li>
               </ul>
             ) : (
-              <p class="empty">未配置邮件服务：访客无法自助找回密码（会提示联系站长），也不会发送到货提醒与管理员通知。</p>
+              <p class="empty">未配置邮件服务：访客无法自助找回密码（会提示联系站长），也不会发送验证码、到货提醒与管理员通知。</p>
             )}
             <div class="inline-actions">
               <a class="btn ghost btn-sm" href="/admin/settings#mail">前往「站点设置 → 邮件服务」配置</a>
@@ -2411,7 +2417,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <div>
             <h1>站点设置</h1>
             <p>
-              基础信息、首页文案、主题外观、邮件服务与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'} · 邮件服务 {mail.key ? '已配置' : '未配置'}。
+              基础信息、首页文案、主题外观、邮件服务与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'} · 邮件服务 {mail.ready ? `已配置（${mail.providerLabel}）` : '未配置'}。
             </p>
           </div>
           <a class="btn ghost" href="/" target="_blank" rel="noopener">预览前台 <span aria-hidden="true">↗</span></a>
@@ -2423,7 +2429,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
               {g.desc ? <p class="muted small">{g.desc}</p> : null}
               <div class="settings-grid">
                 {g.fields.map((f) => (
-                  <label class={f.wide || f.type === 'textarea' ? 'span-2' : ''}>
+                  <label class={f.wide || f.type === 'textarea' ? 'span-2' : ''} data-provider={f.when || undefined}>
                     {f.label}
                     {f.type === 'textarea' ? (
                       <textarea name={f.key} rows={f.rows || 2} placeholder={f.placeholder || ''} autocomplete="off">{settings[f.key] || ''}</textarea>
@@ -2473,17 +2479,28 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             <span class="muted small hint-inline">保存后立即在整站生效（主题、强调色、布局宽度、邮件服务无需重新部署）。</span>
           </div>
         </form>
+        <script
+          nonce={c.get('nonce')}
+          dangerouslySetInnerHTML={{
+            __html:
+              "(function(){var sel=document.querySelector('select[name=\"mail_provider\"]');if(!sel)return;var sync=function(){var v=sel.value;var els=document.querySelectorAll('[data-provider]');for(var i=0;i<els.length;i++){var el=els[i];el.hidden=el.getAttribute('data-provider')!==v;}};sel.addEventListener('change',sync);sync();})();",
+          }}
+        />
         <section class="card settings-section mail-test">
           <h2>测试邮件</h2>
           <p class="muted small">
-            邮件服务状态：{mail.key ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
-            {mail.key ? ` · 发件人 ${mail.from}${mail.notify ? ` · 管理员通知 ${mail.notify}` : ''} · 来源：${mail.source === 'settings' ? '后台设置' : 'Worker 环境变量'}` : ' · 请先填写 Resend API Key 并点击上方「保存全部设置」'}
+            邮件服务状态：{mail.ready ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
+            {mail.ready
+              ? ` · 发信方式 ${mail.providerLabel} · 发件人 ${mail.from}${mail.provider === 'smtp' ? ` · SMTP ${mail.smtp.host}:${mail.smtp.port}（${mail.smtp.secure === 'tls' ? 'SSL/TLS' : mail.smtp.secure === 'starttls' ? 'STARTTLS' : '不加密'}）` : ''}${mail.notify ? ` · 管理员通知 ${mail.notify}` : ''} · 来源：${mail.source === 'settings' ? '后台设置' : 'Worker 环境变量'}`
+              : ' · 请选择发信方式并填写对应配置（Resend API Key，或 SMTP 主机 / 账号 / 授权码）后点击上方「保存全部设置」'}
           </p>
           <form method="post" action="/admin/settings/test-mail" class="inline-form">
             <input type="email" name="to" value={mail.notify || me.email} placeholder="收件邮箱" aria-label="测试邮件收件人" autocomplete="email" required />
-            <button class="btn ghost" type="submit" disabled={!mail.key}>发送测试邮件</button>
+            <button class="btn ghost" type="submit" disabled={!mail.ready}>发送测试邮件</button>
           </form>
-          <p class="muted small">会立即调用 Resend 并显示结果；未验证发件域名时 Resend 只允许发到账号注册邮箱。保存设置后再测试，以免用到旧 Key。</p>
+          <p class="muted small">
+            会立即通过当前发信方式（Resend 或 SMTP）发送并显示原始结果，失败原因会原样回显（例如「SMTP 认证失败（535：…）」）。保存设置后再测试，以免用到旧配置；用 Resend 且发件人仍是 onboarding@resend.dev 时只能发到账号注册邮箱。
+          </p>
         </section>
       </AdminLayout>,
     )
@@ -2493,10 +2510,11 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const form = await c.req.parseBody()
     const values: Record<string, string> = {}
-    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp', 'mail_from', 'notify_email', 'notify_webhook'])
+    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp', 'mail_from', 'notify_email', 'notify_webhook', 'smtp_host', 'smtp_user', 'smtp_port'])
+    const secretKeys = new Set(['mail_resend_key', 'smtp_pass'])
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (!(key in form)) continue
-      if (key === 'mail_resend_key') {
+      if (secretKeys.has(key)) {
         // 密钥不回显：勾选清除才清空，留空表示保持原值
         if (form[`${key}_clear`]) values[key] = ''
         else {
@@ -2517,9 +2535,28 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (values.mail_resend_key && !/^re_[A-Za-z0-9_\-]+$/.test(values.mail_resend_key)) {
       return c.redirect(withMsg('/admin/settings', 'err', 'Resend API Key 一般以 re_ 开头，请检查是否粘贴完整；本次未保存'))
     }
+    if (values.smtp_host && (/\s/.test(values.smtp_host) || values.smtp_host.includes('://') || values.smtp_host.length > 200)) {
+      return c.redirect(withMsg('/admin/settings', 'err', 'SMTP 服务器地址只需填主机名（如 smtp.qq.com），不要带 smtp:// 或空格；本次未保存'))
+    }
+    if (values.smtp_port && !/^\d{1,5}$/.test(values.smtp_port)) {
+      return c.redirect(withMsg('/admin/settings', 'err', 'SMTP 端口需为 1–65535 的数字；本次未保存'))
+    }
+    if (values.smtp_port) {
+      const p = Number.parseInt(values.smtp_port, 10)
+      if (p < 1 || p > 65535) return c.redirect(withMsg('/admin/settings', 'err', 'SMTP 端口需为 1–65535 的数字；本次未保存'))
+    }
     await saveSettings(c.env.DB, values)
     await bumpCacheVersion(c.env.DB)
-    await audit(c.env.DB, c.get('user') as User, 'settings_save', 'settings', Object.keys(values).map((k) => (k === 'mail_resend_key' ? 'mail_resend_key(已更新)' : k)).join(','), ipOf(c))
+    await audit(
+      c.env.DB,
+      c.get('user') as User,
+      'settings_save',
+      'settings',
+      Object.keys(values)
+        .map((k) => (k === 'mail_resend_key' || k === 'smtp_pass' ? `${k}(已更新)` : k))
+        .join(','),
+      ipOf(c),
+    )
     return c.redirect(withMsg('/admin/settings', 'ok', '设置已保存，已即时生效'))
   })
 
@@ -2528,7 +2565,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const form = await c.req.parseBody()
     const cfg = await mailConfig(c.env)
-    if (!cfg.key) return c.redirect(withMsg('/admin/settings', 'err', '邮件服务未配置：请先填写 Resend API Key 并点击「保存全部设置」'))
+    if (!cfg.ready) {
+      return c.redirect(withMsg('/admin/settings', 'err', '邮件服务未配置：请先选择发信方式并填写对应配置（Resend API Key，或 SMTP 主机 / 账号 / 授权码）并点击「保存全部设置」'))
+    }
     const me = c.get('user') as User
     const to = str(form.to).trim().slice(0, 200) || cfg.notify || me.email
     if (!to || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return c.redirect(withMsg('/admin/settings', 'err', '测试收件邮箱格式不正确'))
@@ -2538,17 +2577,17 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       c.env,
       to,
       `[${site}] 测试邮件`,
-      `这是一封来自「${site}」后台的测试邮件。\n\n收到它说明邮件服务已可用：\n- 发件人：${cfg.from}\n- 配置来源：${cfg.source === 'settings' ? '后台设置' : 'Worker 环境变量'}\n- 发送时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}\n\n—— ${site}`,
+      `这是一封来自「${site}」后台的测试邮件。\n\n收到它说明邮件服务已可用：\n- 发信方式：${cfg.providerLabel}${cfg.provider === 'smtp' ? `（${cfg.smtp.host}:${cfg.smtp.port}，${cfg.smtp.secure === 'tls' ? 'SSL/TLS' : cfg.smtp.secure === 'starttls' ? 'STARTTLS' : '不加密'}）` : ''}\n- 发件人：${cfg.from}\n- 配置来源：${cfg.source === 'settings' ? '后台设置' : 'Worker 环境变量'}\n- 发送时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}\n\n—— ${site}`,
       cfg,
     )
-    await audit(db, me, 'mail_test', to, r.ok ? 'ok' : r.error, ipOf(c))
+    await audit(db, me, 'mail_test', to, `${cfg.providerLabel} ${r.ok ? 'ok' : r.error}`, ipOf(c))
+    const via = `（发信方式：${cfg.providerLabel}）`
+    const resendNote = cfg.provider === 'resend' && /onboarding@resend\.dev/i.test(cfg.from) ? '；若发件人仍是 onboarding@resend.dev，只能发到 Resend 账号注册邮箱' : ''
     return c.redirect(
       withMsg(
         '/admin/settings',
         r.ok ? 'ok' : 'err',
-        r.ok
-          ? `测试邮件已发送到 ${to}，请查收（若发件人仍是 onboarding@resend.dev，只能发到 Resend 账号注册邮箱）`
-          : `测试邮件发送失败：${r.error}`,
+        r.ok ? `测试邮件已发送到 ${to}，请查收${via}${resendNote}` : `测试邮件发送失败${via}：${r.error}`,
       ),
     )
   })
@@ -2562,6 +2601,11 @@ const SETTING_CHOICES: Record<string, string[]> = {
   accent_preset: ['orange', 'blue', 'emerald', 'violet', 'rose'],
   layout_width: ['standard', 'wide'],
   blog_layout: ['a', 'c'],
+  mail_provider: ['resend', 'smtp'],
+  smtp_secure: ['tls', 'starttls', 'plain'],
+  code_register: ['0', '1'],
+  code_login: ['0', '1'],
+  forgot_mode: ['code', 'link'],
 }
 
 interface SettingField {
@@ -2573,6 +2617,8 @@ interface SettingField {
   placeholder?: string
   hint?: string
   options?: Array<[string, string]>
+  /** 仅在「发信方式」为对应值时显示（后台用一小段脚本切换 hidden） */
+  when?: 'resend' | 'smtp'
 }
 
 interface SettingGroup {
@@ -2638,12 +2684,74 @@ const SETTING_GROUPS: SettingGroup[] = [
   },
   {
     title: '邮件服务',
-    desc: '用于找回密码、订单补发、到货提醒与管理员通知。填写 Resend API Key 后即可发信；全部留空时回退到 Worker 环境变量（RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK）。',
+    desc: '用于找回密码、验证码、订单补发、到货提醒与管理员通知。发信方式可选 Resend（API Key，送达率好）或 SMTP（QQ / 163 / 企业邮箱等，用授权码即可）。全部留空时回退到 Worker 环境变量（RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK，或 SMTP_HOST / SMTP_PORT / SMTP_SECURE / SMTP_USER / SMTP_PASS）。',
     fields: [
-      { key: 'mail_resend_key', label: 'Resend API Key', type: 'password', placeholder: 're_xxxxxxxxxxxxxxxx', hint: '在 resend.com → API Keys 创建；保存后不再回显，留空表示保持已保存的 Key 不变' },
-      { key: 'mail_from', label: '发件人', placeholder: '逆行者AI <noreply@你的域名>', hint: '格式「名称 <邮箱>」；不填默认 onboarding@resend.dev（只能发到 Resend 账号注册邮箱，域名验证后可发任意邮箱）' },
+      {
+        key: 'mail_provider',
+        label: '发信方式',
+        type: 'select',
+        options: [
+          ['resend', 'Resend（API Key）'],
+          ['smtp', 'SMTP（QQ / 163 / 企业邮箱，授权码登录）'],
+        ],
+        hint: '所选方式未填写完整时会自动尝试另一种；Cloudflare Workers 无法连 25 端口，SMTP 请用 465（SSL/TLS）或 587（STARTTLS）',
+      },
+      { key: 'mail_resend_key', label: 'Resend API Key', type: 'password', when: 'resend', placeholder: 're_xxxxxxxxxxxxxxxx', hint: '在 resend.com → API Keys 创建；保存后不再回显，留空表示保持已保存的 Key 不变' },
+      { key: 'smtp_host', label: 'SMTP 服务器', when: 'smtp', placeholder: 'smtp.qq.com', hint: 'QQ 邮箱 smtp.qq.com · 163 邮箱 smtp.163.com · 企业微信邮箱 smtp.exmail.qq.com；只填主机名，不带协议和端口' },
+      { key: 'smtp_port', label: 'SMTP 端口', when: 'smtp', placeholder: '465', hint: 'SSL/TLS 用 465，STARTTLS 用 587；端口 25 在 Cloudflare Workers 出站被禁用' },
+      {
+        key: 'smtp_secure',
+        label: '加密方式',
+        type: 'select',
+        when: 'smtp',
+        options: [
+          ['tls', 'SSL/TLS（465，推荐）'],
+          ['starttls', 'STARTTLS（587）'],
+          ['plain', '不加密（仅本机 / 内网调试）'],
+        ],
+      },
+      { key: 'smtp_user', label: 'SMTP 账号', when: 'smtp', placeholder: 'you@qq.com', hint: '一般就是你的邮箱地址' },
+      { key: 'smtp_pass', label: 'SMTP 授权码 / 密码', type: 'password', when: 'smtp', placeholder: '邮箱后台生成的授权码', hint: 'QQ / 163 填「授权码」而不是登录密码；保存后不再回显，留空表示保持不变' },
+      { key: 'mail_from', label: '发件人', placeholder: '逆行者AI <noreply@你的域名>', hint: '格式「名称 <邮箱>」；SMTP 留空默认用 SMTP 账号本身（QQ / 163 要求发件人与账号一致）；Resend 不填默认 onboarding@resend.dev（只能发到账号注册邮箱）' },
       { key: 'notify_email', label: '管理员通知邮箱', placeholder: 'you@example.com', hint: '新订单、低库存、兑换码临期等提醒发到这里；留空则不发提醒邮件' },
       { key: 'notify_webhook', label: '通知 Webhook（可选）', type: 'url', placeholder: 'https://qyapi.weixin.qq.com/…', hint: '支持企业微信 / 飞书 / 钉钉群机器人，POST JSON：{subject, msgtype, text_content, text}' },
+    ],
+  },
+  {
+    title: '邮箱验证码',
+    desc: '开启后发送一次性 6 位邮箱验证码（仅保存哈希），均需要上面的邮件服务可用；邮件服务未配置时会自动跳过验证，避免把用户锁在门外。',
+    fields: [
+      {
+        key: 'forgot_mode',
+        label: '找回密码方式',
+        type: 'select',
+        options: [
+          ['code', '输入邮箱验证码后重置（推荐）'],
+          ['link', '发送一次性重置链接（30 分钟有效）'],
+        ],
+        hint: '后台「用户 → 生成重置链接」始终可用，不受此项影响',
+      },
+      {
+        key: 'code_register',
+        label: '注册时验证邮箱',
+        type: 'select',
+        options: [
+          ['0', '关闭（直接注册）'],
+          ['1', '开启（注册需填写邮箱验证码）'],
+        ],
+        hint: '开启后新用户必须收到邮箱验证码才能完成注册',
+      },
+      {
+        key: 'code_login',
+        label: '登录时邮箱二步验证',
+        type: 'select',
+        options: [
+          ['0', '关闭（密码正确即登录）'],
+          ['1', '开启（密码正确后还需邮箱验证码）'],
+        ],
+        hint: '开启后所有未开启 TOTP 两步验证的账号（包括管理员）登录都要邮箱验证码；已开启 TOTP 的账号仍走身份验证器',
+      },
+      { key: 'code_ttl_minutes', label: '验证码有效期（分钟）', placeholder: '10', hint: '5–30 分钟，默认 10；单个验证码最多尝试 5 次，错误过多需重新获取' },
     ],
   },
   {

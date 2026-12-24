@@ -2,6 +2,7 @@
 // Run: node scripts/test-flow.mjs
 import { readFileSync } from 'node:fs'
 import { createHmac } from 'node:crypto'
+import net from 'node:net'
 import { startServer } from './node-server.mjs'
 
 const results = []
@@ -43,6 +44,137 @@ function client(base) {
       return { status: res.status, location: res.headers.get('location') || '', text, headers: res.headers }
     },
   }
+}
+
+// Minimal fake SMTP server for exercising the Worker's SMTP client over a real TCP socket.
+function startFakeSmtp() {
+  const state = { messages: [], mode: 'ok', advertise: 'PLAIN LOGIN', sawAuth: [] }
+  const server = net.createServer((sock) => {
+    let buf = ''
+    let inData = false
+    let dataLines = []
+    let cur = { from: '', to: '', authStep: 0, loginUser: '' }
+    const send = (line) => sock.write(line + '\r\n')
+    sock.write('220 fake-smtp.local ESMTP ready\r\n')
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      let idx
+      while ((idx = buf.indexOf('\r\n')) >= 0) {
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 2)
+        if (inData) {
+          if (line === '.') {
+            inData = false
+            state.messages.push({ from: cur.from, to: cur.to, raw: dataLines.join('\r\n') })
+            dataLines = []
+            cur = { from: cur.from, to: cur.to, authStep: 0, loginUser: '' }
+            send('250 2.0.0 OK queued')
+          } else {
+            dataLines.push(line.startsWith('..') ? line.slice(1) : line)
+          }
+          continue
+        }
+        if (cur.authStep === 1) {
+          cur.loginUser = Buffer.from(line, 'base64').toString('utf8')
+          cur.authStep = 2
+          send('334 UGFzc3dvcmQ6')
+          continue
+        }
+        if (cur.authStep === 2) {
+          const pass = Buffer.from(line, 'base64').toString('utf8')
+          state.sawAuth.push({ mechanism: 'LOGIN', user: cur.loginUser, pass })
+          cur.authStep = 0
+          if (state.mode === 'ok' && cur.loginUser === 'bot@test.com' && pass === 'auth-code-123') send('235 2.7.0 Authentication successful')
+          else send('535 5.7.8 Error: authentication failed')
+          continue
+        }
+        const up = line.toUpperCase()
+        if (up.startsWith('EHLO') || up.startsWith('HELO')) {
+          send('250-fake-smtp.local')
+          send(`250-AUTH ${state.advertise}`)
+          send('250-SIZE 10485760')
+          send('250 8BITMIME')
+          continue
+        }
+        if (up.startsWith('AUTH PLAIN')) {
+          const b = line.slice('AUTH PLAIN'.length).trim()
+          const parts = Buffer.from(b, 'base64').toString('utf8').split('\u0000')
+          const user = parts[1] || ''
+          const pass = parts[2] || ''
+          state.sawAuth.push({ mechanism: 'PLAIN', user, pass })
+          if (state.mode === 'ok' && user === 'bot@test.com' && pass === 'auth-code-123') send('235 2.7.0 Authentication successful')
+          else send('535 5.7.8 Error: authentication failed')
+          continue
+        }
+        if (up === 'AUTH LOGIN') {
+          cur.authStep = 1
+          send('334 VXNlcm5hbWU6')
+          continue
+        }
+        if (up.startsWith('MAIL FROM')) {
+          cur.from = line
+          send('250 2.1.0 OK')
+          continue
+        }
+        if (up.startsWith('RCPT TO')) {
+          cur.to = line
+          send('250 2.1.5 OK')
+          continue
+        }
+        if (up === 'DATA') {
+          inData = true
+          dataLines = []
+          send('354 End data with <CR><LF>.<CR><LF>')
+          continue
+        }
+        if (up === 'QUIT') {
+          send('221 2.0.0 Bye')
+          sock.end()
+          continue
+        }
+        if (up === 'RSET' || up === 'NOOP') {
+          send('250 OK')
+          continue
+        }
+        send('502 Command not implemented')
+      }
+    })
+    sock.on('error', () => {})
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () =>
+      resolve({
+        server,
+        port: server.address().port,
+        state,
+        close: () => new Promise((r) => server.close(() => r())),
+      }),
+    )
+  })
+}
+
+function decodeMail(msg) {
+  const raw = msg?.raw || ''
+  const idx = raw.indexOf('\r\n\r\n')
+  const headers = idx >= 0 ? raw.slice(0, idx) : raw
+  const body = idx >= 0 ? raw.slice(idx + 4) : ''
+  let text = ''
+  try {
+    text = Buffer.from(body.replace(/\r\n/g, ''), 'base64').toString('utf8')
+  } catch {
+    text = ''
+  }
+  return { headers, text }
+}
+
+function codeFromMail(msg) {
+  const m = /验证码为：\s*(\d{6})/.exec(decodeMail(msg).text)
+  return m ? m[1] : ''
+}
+
+function recipientOf(msg) {
+  const m = /RCPT TO:<([^>]+)>/i.exec(msg?.to || '')
+  return m ? m[1] : ''
 }
 
 function base32Decode(str) {
@@ -775,6 +907,175 @@ try {
   check(r.status === 302 && kv('mail_resend_key') === '', '测试后清理邮件 Key')
   r = await admin.req('/forgot', { method: 'POST', form: { email: 'user@test.com' } })
   check(r.status === 302 && r.location.startsWith('/forgot?err=') && !db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset'").get(u.id), '清除 Key 后忘记密码再次提示联系站长且不生成令牌')
+
+  // ===== 12m-3. SMTP 发信通道 + 邮箱验证码（注册 / 登录 / 找回密码） =====
+  const fakeSmtp = await startFakeSmtp()
+  r = await admin.req('/admin/settings', {
+    method: 'POST',
+    form: { mail_provider: 'smtp', smtp_host: '127.0.0.1', smtp_port: String(fakeSmtp.port), smtp_secure: 'plain', smtp_user: 'bot@test.com', smtp_pass: 'auth-code-123', mail_from: '逆行者AI <bot@test.com>' },
+  })
+  check(
+    r.status === 302 && r.location.startsWith('/admin/settings?ok=') && kv('mail_provider') === 'smtp' && kv('smtp_host') === '127.0.0.1' && kv('smtp_pass') === 'auth-code-123',
+    '后台保存 SMTP 发信配置（方式 / 主机 / 端口 / 加密 / 账号 / 授权码）',
+  )
+  r = await admin.req('/admin/settings')
+  check(
+    r.status === 200 && r.text.includes('name="mail_provider"') && r.text.includes('name="smtp_host"') && r.text.includes('name="smtp_port"') && r.text.includes('name="smtp_secure"') && r.text.includes('name="smtp_user"') && r.text.includes('name="smtp_pass"') && !r.text.includes('auth-code-123') && r.text.includes('已保存（留空保持不变）') && r.text.includes('邮件服务 已配置（SMTP）'),
+    '设置页展示发信方式与 SMTP 字段，授权码不回显且显示已保存',
+  )
+  check(
+    r.text.includes('name="code_register"') && r.text.includes('name="code_login"') && r.text.includes('name="forgot_mode"') && r.text.includes('name="code_ttl_minutes"') && r.text.includes('邮箱验证码'),
+    '设置页新增「邮箱验证码」分组（注册 / 登录 / 找回方式 / 有效期）',
+  )
+  r = await admin.req('/admin/system')
+  check(
+    r.status === 200 && r.text.includes('id="mail"') && r.text.includes(`127.0.0.1:${fakeSmtp.port}`) && r.text.includes('bot@test.com') && r.text.includes('SMTP') && !r.text.includes('auth-code-123'),
+    '系统页展示 SMTP 主机端口与账号，不泄露授权码',
+  )
+
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'ok@example.com' } })
+  const smtpOkLoc = decodeURIComponent(r.location)
+  check(r.status === 302 && smtpOkLoc.includes('ok=') && smtpOkLoc.includes('SMTP') && fakeSmtp.state.messages.length === 1, 'SMTP 测试邮件发送成功并提示发信方式')
+  const smtpFirst = fakeSmtp.state.messages[0]
+  const smtpFirstDecoded = decodeMail(smtpFirst)
+  check(
+    recipientOf(smtpFirst) === 'ok@example.com' && smtpFirstDecoded.headers.includes('Subject: =?UTF-8?B?') && smtpFirstDecoded.headers.includes('Content-Type: text/plain; charset=UTF-8') && smtpFirstDecoded.text.includes('测试邮件') && smtpFirstDecoded.text.includes('SMTP'),
+    'SMTP 邮件头 UTF-8 编码正确、正文为测试邮件内容',
+  )
+  check(fakeSmtp.state.sawAuth.some((a) => a.mechanism === 'PLAIN' && a.user === 'bot@test.com' && a.pass === 'auth-code-123'), 'SMTP 客户端使用 AUTH PLAIN 携带账号与授权码')
+
+  fakeSmtp.state.advertise = 'LOGIN'
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'login@example.com' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('ok=') && fakeSmtp.state.messages.length === 2 && fakeSmtp.state.sawAuth.some((a) => a.mechanism === 'LOGIN'), 'SMTP 服务器仅支持 AUTH LOGIN 时也能发送成功')
+
+  fakeSmtp.state.mode = 'badauth'
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'bad@example.com' } })
+  const smtpBadLoc = decodeURIComponent(r.location)
+  check(r.status === 302 && smtpBadLoc.includes('err=') && smtpBadLoc.includes('535') && smtpBadLoc.includes('认证失败'), 'SMTP 授权码错误时原样回显服务器 535 错误')
+  fakeSmtp.state.mode = 'ok'
+  fakeSmtp.state.advertise = 'PLAIN LOGIN'
+
+  r = await admin.req('/admin/settings', { method: 'POST', form: { smtp_host: 'smtp://smtp.qq.com', smtp_port: '465' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('err=') && kv('smtp_host') === '127.0.0.1', 'SMTP 主机带协议前缀时拒绝保存')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { smtp_port: '70000' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('err=') && kv('smtp_port') === String(fakeSmtp.port), 'SMTP 端口超出范围时拒绝保存')
+
+  // ---- 开启注册 / 登录邮箱验证码与找回密码验证码模式 ----
+  r = await admin.req('/admin/settings', { method: 'POST', form: { code_register: '1', code_login: '1', forgot_mode: 'code', code_ttl_minutes: '10' } })
+  check(r.status === 302 && kv('code_register') === '1' && kv('code_login') === '1' && kv('forgot_mode') === 'code', '开启注册 / 登录邮箱验证码与找回密码验证码模式')
+
+  const regClient = client(base)
+  r = await regClient.req('/register')
+  check(r.status === 200 && r.text.includes('name="code"') && r.text.includes('发送验证码') && r.text.includes('验证并注册'), '开启后注册页展示邮箱验证码输入与发送按钮')
+
+  r = await regClient.req('/register/code', { method: 'POST', form: { email: 'coder@test.com' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('ok=') && decodeURIComponent(r.location).includes('验证码已发送到 coder@test.com'), '注册：发送邮箱验证码成功并回到注册页提示')
+  const regMsg = fakeSmtp.state.messages.at(-1)
+  const regCode = codeFromMail(regMsg)
+  check(recipientOf(regMsg) === 'coder@test.com' && /^\d{6}$/.test(regCode) && decodeMail(regMsg).text.includes('注册账号'), '注册验证码邮件包含 6 位验证码与用途说明')
+  check(
+    !!db.prepare("SELECT id FROM email_codes WHERE email='coder@test.com' AND purpose='register' AND used_at IS NULL").get() && !JSON.stringify(db.prepare("SELECT * FROM email_codes WHERE email='coder@test.com'").all()).includes(regCode),
+    '验证码仅保存哈希不落明文',
+  )
+
+  r = await regClient.req('/register/code', { method: 'POST', form: { email: 'coder@test.com' } })
+  check(r.status === 302 && r.location.includes('err=code_rate'), '60 秒内重复发送验证码被频控拦截')
+  r = await regClient.req(r.location)
+  check(r.status === 200 && r.text.includes('验证码发送过于频繁'), '频控提示在注册页以中文显示')
+
+  const wrongRegCode = regCode === '000000' ? '111111' : '000000'
+  r = await regClient.req('/register', { method: 'POST', form: { email: 'coder@test.com', password: 'password123', nickname: '验证码用户', code: wrongRegCode } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('验证码不正确') && !db.prepare("SELECT id FROM users WHERE email='coder@test.com'").get(), '注册验证码错误时拒绝注册并提示')
+  check(db.prepare("SELECT attempts FROM email_codes WHERE email='coder@test.com' AND purpose='register' ORDER BY id DESC LIMIT 1").get().attempts === 1, '验证码错误次数累加到 email_codes.attempts')
+
+  r = await regClient.req('/register', { method: 'POST', form: { email: 'coder@test.com', password: 'password123', nickname: '验证码用户', code: regCode } })
+  check(r.status === 302 && r.location.startsWith('/me?ok=') && regClient.cookie.includes('nxz_sid=') && !!db.prepare("SELECT id FROM users WHERE email='coder@test.com'").get(), '填写正确邮箱验证码后注册成功并登录')
+  check(!!db.prepare("SELECT used_at FROM email_codes WHERE email='coder@test.com' AND purpose='register' ORDER BY id DESC LIMIT 1").get().used_at, '注册成功后验证码标记为已使用')
+
+  // ---- 登录邮箱验证码 ----
+  const loginCodeClient = client(base)
+  r = await loginCodeClient.req('/login', { method: 'POST', form: { email: 'coder@test.com', password: 'password123' } })
+  check(r.status === 302 && r.location.startsWith('/login/email-code') && !loginCodeClient.cookie.includes('nxz_sid='), '开启登录邮箱验证码后密码正确进入验证码页而非直接登录')
+  const loginMsg1 = fakeSmtp.state.messages.at(-1)
+  const loginCode1 = codeFromMail(loginMsg1)
+  check(recipientOf(loginMsg1) === 'coder@test.com' && /^\d{6}$/.test(loginCode1) && decodeMail(loginMsg1).text.includes('登录账号'), '登录验证码邮件发送到账号邮箱')
+  r = await loginCodeClient.req('/login/email-code')
+  check(r.status === 200 && r.text.includes('邮箱验证码') && r.text.includes('c***@test.com') && !r.text.includes('coder@test.com'), '邮箱验证码页展示脱敏邮箱与验证码表单')
+  const noCookieClient = client(base)
+  r = await noCookieClient.req('/login/email-code')
+  check(r.status === 302 && r.location.startsWith('/login'), '没有验证会话时直接访问邮箱验证码页会被重定向回登录')
+  r = await loginCodeClient.req('/login/email-code', { method: 'POST', form: { code: loginCode1 === '000000' ? '111111' : '000000' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('验证码不正确') && !loginCodeClient.cookie.includes('nxz_sid='), '登录邮箱验证码错误时拒绝登录')
+
+  db.prepare("DELETE FROM login_attempts WHERE key LIKE 'logincode-cd:%'").run()
+  r = await loginCodeClient.req('/login/email-code/resend', { method: 'POST', form: {} })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('新的验证码已发送'), '邮箱验证码页可重新发送验证码')
+  const loginMsg2 = fakeSmtp.state.messages.at(-1)
+  const loginCode2 = codeFromMail(loginMsg2)
+  if (loginCode1 !== loginCode2) {
+    r = await loginCodeClient.req('/login/email-code', { method: 'POST', form: { code: loginCode1 } })
+    check(r.status === 302 && decodeURIComponent(r.location).includes('err=') && !loginCodeClient.cookie.includes('nxz_sid='), '重新发送后旧验证码立即失效')
+  }
+  r = await loginCodeClient.req('/login/email-code', { method: 'POST', form: { code: loginCode2 } })
+  check(r.status === 302 && r.location === '/me' && loginCodeClient.cookie.includes('nxz_sid=') && !loginCodeClient.cookie.includes('nxz_ec='), '填写正确登录验证码后完成登录并清除验证码 Cookie')
+
+  // ---- 找回密码：邮箱验证码模式 ----
+  const forgotClient = client(base)
+  r = await forgotClient.req('/forgot')
+  check(r.status === 200 && r.text.includes('发送验证码') && r.text.includes('验证并重置密码') && r.text.includes('name="code"'), '找回密码页切换为验证码模式')
+  r = await forgotClient.req('/forgot/code', { method: 'POST', form: { email: 'coder@test.com' } })
+  const forgotMsg = fakeSmtp.state.messages.at(-1)
+  const forgotCode = codeFromMail(forgotMsg)
+  const knownForgotLoc = r.location
+  check(r.status === 302 && decodeURIComponent(knownForgotLoc).includes('如果该邮箱已注册') && /^\d{6}$/.test(forgotCode) && decodeMail(forgotMsg).text.includes('重置密码'), '找回密码：发送 6 位验证码到注册邮箱')
+  const countBeforeUnknown = fakeSmtp.state.messages.length
+  r = await forgotClient.req('/forgot/code', { method: 'POST', form: { email: 'nobody-reset@test.com' } })
+  check(
+    r.status === 302 && new URL('http://x' + r.location).searchParams.get('ok') === new URL('http://x' + knownForgotLoc).searchParams.get('ok') && fakeSmtp.state.messages.length === countBeforeUnknown,
+    '找回密码发送验证码对未注册邮箱给出同样提示且不发信（防枚举）',
+  )
+  r = await forgotClient.req('/forgot', { method: 'POST', form: { email: 'coder@test.com', code: forgotCode === '000000' ? '111111' : '000000' } })
+  check(r.status === 302 && r.location.includes('err=bad_code') && !db.prepare("SELECT id FROM auth_tokens WHERE user_id=(SELECT id FROM users WHERE email='coder@test.com') AND type='reset'").get(), '找回密码验证码错误时拒绝且不生成重置令牌')
+  check(db.prepare("SELECT attempts FROM email_codes WHERE email='coder@test.com' AND purpose='reset' ORDER BY id DESC LIMIT 1").get().attempts === 1, '找回密码验证码错误也累计尝试次数')
+  r = await forgotClient.req('/forgot', { method: 'POST', form: { email: 'coder@test.com', code: forgotCode } })
+  const resetWithCodeLoc = r.location
+  const resetWithCodeTok = decodeURIComponent(resetWithCodeLoc).match(/token=([A-Za-z0-9_-]+)/)?.[1] || ''
+  check(
+    r.status === 302 && resetWithCodeLoc.startsWith('/reset?token=') && !!resetWithCodeTok && !!db.prepare("SELECT id FROM auth_tokens WHERE user_id=(SELECT id FROM users WHERE email='coder@test.com') AND type='reset' AND used_at IS NULL").get(),
+    '验证码正确后换发一次性重置令牌并跳到设置新密码页',
+  )
+  r = await forgotClient.req('/reset?token=' + encodeURIComponent(resetWithCodeTok))
+  check(r.status === 200 && r.text.includes('name="confirm"'), '验证码换取的重置令牌可打开设置新密码页')
+  r = await forgotClient.req('/reset', { method: 'POST', form: { token: resetWithCodeTok, password: 'coderpass456', confirm: 'coderpass456' } })
+  check(r.status === 302 && r.location.startsWith('/login?ok='), '通过邮箱验证码重置密码成功')
+
+  db.prepare("DELETE FROM login_attempts WHERE key LIKE 'logincode-cd:%' OR key LIKE 'logincode:%'").run()
+  const afterResetClient = client(base)
+  r = await afterResetClient.req('/login', { method: 'POST', form: { email: 'coder@test.com', password: 'password123' } })
+  check(r.status === 302 && r.location.includes('err=credentials'), '验证码重置后旧密码无法登录')
+  r = await afterResetClient.req('/login', { method: 'POST', form: { email: 'coder@test.com', password: 'coderpass456' } })
+  check(r.status === 302 && r.location.startsWith('/login/email-code'), '验证码重置后新密码可进入登录验证码步骤')
+
+  // ---- 找回密码：切回重置链接模式仍可用 SMTP 发送 ----
+  r = await admin.req('/admin/settings', { method: 'POST', form: { forgot_mode: 'link' } })
+  r = await forgotClient.req('/forgot')
+  check(r.status === 200 && r.text.includes('发送重置链接') && !r.text.includes('name="code"'), '切换找回方式为「重置链接」后页面回到链接模式')
+  db.prepare("DELETE FROM login_attempts WHERE key LIKE 'forgot:%' OR key LIKE 'forgot-cd:%'").run()
+  r = await forgotClient.req('/forgot', { method: 'POST', form: { email: 'coder@test.com' } })
+  const linkMsg = fakeSmtp.state.messages.at(-1)
+  check(r.status === 302 && decodeURIComponent(r.location).includes('重置链接') && decodeMail(linkMsg).text.includes('/reset?token='), '链接模式下通过 SMTP 发送重置链接邮件')
+
+  // ---- 清理：恢复未配置邮件服务，避免影响后续断言 ----
+  r = await admin.req('/admin/settings', {
+    method: 'POST',
+    form: { mail_provider: 'resend', smtp_host: '', smtp_port: '465', smtp_secure: 'tls', smtp_user: '', smtp_pass: '', smtp_pass_clear: '1', mail_from: '', code_register: '0', code_login: '0', forgot_mode: 'code', code_ttl_minutes: '10' },
+  })
+  check(r.status === 302 && kv('smtp_host') === '' && kv('smtp_pass') === '' && kv('code_register') === '0' && kv('code_login') === '0', '清理 SMTP 与验证码配置')
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && r.text.includes('邮件服务 未配置'), '清理后邮件服务回到未配置状态')
+  r = await forgotClient.req('/forgot', { method: 'POST', form: { email: 'coder@test.com' } })
+  check(r.status === 302 && r.location.startsWith('/forgot?err='), '清理后找回密码再次提示联系站长')
+  await fakeSmtp.close()
 
   // ===== 12n. 订单退款 / 导出 / 审计 / 运维 / 到货提醒 / 图片 alt =====
   r = await admin.req('/admin/orders')

@@ -1,6 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types'
 import type { Env, User } from './core'
 import { bjDay, getSettings, nowIso, randomString, sha256Hex, str } from './core'
+import { sendSmtpMail } from './smtp'
 
 type Ctx = { waitUntil?: (p: Promise<unknown>) => void } | undefined
 
@@ -64,7 +65,18 @@ async function deliver(env: Env, ctx: Ctx, tasks: Promise<unknown>[]): Promise<v
   }
 }
 
+export interface SmtpConfig {
+  host: string
+  port: number
+  secure: 'tls' | 'starttls' | 'plain'
+  user: string
+  pass: string
+}
+
 export interface MailConfig {
+  /** 实际生效的发信方式（所选方式未配置完整时自动回退到另一种） */
+  provider: 'resend' | 'smtp'
+  providerLabel: string
   /** Resend API Key（后台设置优先，其次 Worker 环境变量） */
   key: string
   from: string
@@ -72,6 +84,9 @@ export interface MailConfig {
   notify: string
   /** 管理员通知 Webhook（企业微信 / 飞书 / 钉钉机器人） */
   webhook: string
+  smtp: SmtpConfig
+  /** 当前发信方式是否已配置完整，可以发信 */
+  ready: boolean
   /** 配置来源：settings=后台设置（或后台+环境变量混合）、env=仅环境变量、none=未配置 */
   source: 'settings' | 'env' | 'none'
 }
@@ -84,14 +99,47 @@ export async function mailConfig(env: Env): Promise<MailConfig> {
   } catch {
     // 数据库不可用时退回环境变量
   }
-  const pick = (dbVal: string | undefined, envVal: string | undefined) => (str(dbVal).trim() || str(envVal).trim())
+  const pick = (dbVal: string | undefined, envVal: string | undefined) => str(dbVal).trim() || str(envVal).trim()
   const key = pick(s.mail_resend_key, env.RESEND_API_KEY)
-  const from = pick(s.mail_from, env.MAIL_FROM) || '逆行者AI <onboarding@resend.dev>'
-  const notify = pick(s.notify_email, env.NOTIFY_EMAIL)
+  const smtpHost = pick(s.smtp_host, env.SMTP_HOST)
+  const smtpPort = Number.parseInt(pick(s.smtp_port, env.SMTP_PORT) || '465', 10) || 465
+  const secureRaw = pick(s.smtp_secure, env.SMTP_SECURE).toLowerCase()
+  const secure: SmtpConfig['secure'] = secureRaw === 'starttls' || secureRaw === 'plain' || secureRaw === 'tls' ? secureRaw : 'tls'
+  const smtpUser = pick(s.smtp_user, env.SMTP_USER)
+  const smtpPass = pick(s.smtp_pass, env.SMTP_PASS)
+  const notch = pick(s.notify_email, env.NOTIFY_EMAIL)
   const webhook = pick(s.notify_webhook, env.NOTIFY_WEBHOOK)
-  const fromDb = !!(str(s.mail_resend_key).trim() || str(s.mail_from).trim() || str(s.notify_email).trim() || str(s.notify_webhook).trim())
-  const source: MailConfig['source'] = !key && !notify && !webhook ? 'none' : fromDb ? 'settings' : 'env'
-  return { key, from, notify, webhook, source }
+  const resendReady = !!key
+  const smtpReady = !!smtpHost && Number.isFinite(smtpPort) && smtpPort > 0 && smtpPort <= 65535
+  const want = pick(s.mail_provider, env.MAIL_PROVIDER).toLowerCase() === 'smtp' ? 'smtp' : 'resend'
+  let provider: MailConfig['provider'] = want
+  if (provider === 'resend' && !resendReady && smtpReady) provider = 'smtp'
+  if (provider === 'smtp' && !smtpReady && resendReady) provider = 'resend'
+  let from = pick(s.mail_from, env.MAIL_FROM)
+  // SMTP 场景未填发件人时，默认用 SMTP 账号本身（QQ / 163 要求发件人与登录账号一致）
+  if (!from) from = provider === 'smtp' && smtpUser.includes('@') ? smtpUser : '逆行者AI <onboarding@resend.dev>'
+  const ready = provider === 'smtp' ? smtpReady : resendReady
+  const fromDb = !!(
+    str(s.mail_resend_key).trim() ||
+    str(s.mail_from).trim() ||
+    str(s.notify_email).trim() ||
+    str(s.notify_webhook).trim() ||
+    str(s.smtp_host).trim() ||
+    str(s.smtp_user).trim() ||
+    str(s.smtp_pass).trim()
+  )
+  const source: MailConfig['source'] = !ready && !notch && !webhook ? 'none' : fromDb ? 'settings' : 'env'
+  return {
+    provider,
+    providerLabel: provider === 'smtp' ? 'SMTP' : 'Resend',
+    key,
+    from,
+    notify: notch,
+    webhook,
+    smtp: { host: smtpHost, port: smtpPort, secure, user: smtpUser, pass: smtpPass },
+    ready,
+    source,
+  }
 }
 
 export interface MailResult {
@@ -99,11 +147,14 @@ export interface MailResult {
   error: string
 }
 
-/** 真正发出并等待 Resend 响应，用于后台「发送测试邮件」和需要结果的场景。 */
+/** 真正发出并等待响应（Resend API 或 SMTP），用于验证码、后台「发送测试邮件」和需要结果的场景。 */
 export async function sendMailNow(env: Env, to: string, subject: string, text: string, cfg?: MailConfig): Promise<MailResult> {
   const conf = cfg || (await mailConfig(env))
-  if (!conf.key) return { ok: false, error: '未配置 Resend API Key' }
   if (!to) return { ok: false, error: '收件人为空' }
+  if (!conf.ready) {
+    return { ok: false, error: conf.provider === 'smtp' ? '未配置 SMTP 服务器（后台「站点设置 → 邮件服务」）' : '未配置 Resend API Key' }
+  }
+  if (conf.provider === 'smtp') return sendSmtpMail(conf.smtp, conf.from, to, subject, text)
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
@@ -126,14 +177,17 @@ export async function sendMailNow(env: Env, to: string, subject: string, text: s
 
 export async function sendMail(env: Env, to: string, subject: string, text: string, ctx?: Ctx, cfg?: MailConfig): Promise<boolean> {
   const conf = cfg || (await mailConfig(env))
-  if (!conf.key || !to) return false
-  const p = fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { authorization: `Bearer ${conf.key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ from: conf.from, to: [to], subject, text }),
-  })
-    .then((res) => res.ok)
-    .catch(() => false)
+  if (!conf.ready || !to) return false
+  const p =
+    conf.provider === 'smtp'
+      ? sendSmtpMail(conf.smtp, conf.from, to, subject, text).then((r) => r.ok)
+      : fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${conf.key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ from: conf.from, to: [to], subject, text }),
+        })
+          .then((res) => res.ok)
+          .catch(() => false)
   if (ctx && typeof ctx.waitUntil === 'function') {
     ctx.waitUntil(p)
     return true
@@ -145,7 +199,7 @@ export async function sendMail(env: Env, to: string, subject: string, text: stri
 export async function notifyAdmin(env: Env, subject: string, text: string, ctx?: Ctx): Promise<void> {
   const cfg = await mailConfig(env)
   const tasks: Promise<unknown>[] = []
-  if (cfg.key && cfg.notify) tasks.push(sendMail(env, cfg.notify, subject, text, undefined, cfg))
+  if (cfg.ready && cfg.notify) tasks.push(sendMail(env, cfg.notify, subject, text, undefined, cfg))
   if (cfg.webhook) {
     tasks.push(
       fetch(cfg.webhook, {
@@ -233,6 +287,84 @@ export async function consumeAuthToken(db: D1Database, type: string, rawToken: s
   if (!row) return null
   const ok = await markTokenUsed(db, row.id)
   return ok ? row.user_id : null
+}
+
+/* ------------------------------------------------------------------ */
+/* Email verification codes (register / login / reset)                 */
+/* ------------------------------------------------------------------ */
+
+export type EmailCodePurpose = 'register' | 'login' | 'reset'
+export type EmailCodeCheck = 'ok' | 'invalid' | 'expired'
+
+const CODE_MAX_ATTEMPTS = 5
+
+async function hashCode(email: string, purpose: EmailCodePurpose, code: string): Promise<string> {
+  return sha256Hex(`${purpose}:${email}:${code}:nxz-email-code`)
+}
+
+/** 生成 6 位数字验证码并落库（仅存哈希，同一邮箱+用途的旧验证码立即作废）。 */
+export async function createEmailCode(
+  db: D1Database,
+  email: string,
+  purpose: EmailCodePurpose,
+  userId: number | null,
+  ttlMs: number,
+): Promise<string> {
+  const code = randomString('0123456789', 6)
+  const now = nowIso()
+  await db
+    .prepare('UPDATE email_codes SET used_at = ? WHERE email = ? AND purpose = ? AND used_at IS NULL')
+    .bind(now, email, purpose)
+    .run()
+  await db
+    .prepare('INSERT INTO email_codes (email, purpose, code_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(email, purpose, await hashCode(email, purpose, code), userId, new Date(Date.now() + ttlMs).toISOString(), now)
+    .run()
+  return code
+}
+
+/** 校验验证码：错误会累加 attempts（达到上限需重发），成功即一次性消费。 */
+export async function verifyEmailCode(db: D1Database, email: string, purpose: EmailCodePurpose, code: string): Promise<EmailCodeCheck> {
+  const raw = str(code).replace(/\s+/g, '')
+  if (!/^\d{6}$/.test(raw)) return 'invalid'
+  const row = await db
+    .prepare('SELECT id, code_hash, attempts, expires_at FROM email_codes WHERE email = ? AND purpose = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1')
+    .bind(email, purpose)
+    .first<{ id: number; code_hash: string; attempts: number; expires_at: string }>()
+  if (!row) return 'expired'
+  if (row.expires_at <= nowIso() || (row.attempts ?? 0) >= CODE_MAX_ATTEMPTS) return 'expired'
+  const hash = await hashCode(email, purpose, raw)
+  if (hash !== row.code_hash) {
+    await db.prepare('UPDATE email_codes SET attempts = attempts + 1 WHERE id = ?').bind(row.id).run()
+    return 'invalid'
+  }
+  const upd = await db.prepare('UPDATE email_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').bind(nowIso(), row.id).run()
+  return (upd.meta.changes ?? 0) === 1 ? 'ok' : 'invalid'
+}
+
+/** 删除某个邮箱+用途下未使用的验证码（例如注册成功 / 登录完成后清理）。 */
+export async function clearEmailCodes(db: D1Database, email: string, purpose: EmailCodePurpose): Promise<void> {
+  await db
+    .prepare('UPDATE email_codes SET used_at = ? WHERE email = ? AND purpose = ? AND used_at IS NULL')
+    .bind(nowIso(), email, purpose)
+    .run()
+}
+
+/** 发送邮箱验证码邮件，返回真实发送结果（含原始错误，便于后台与页面提示）。 */
+export async function sendEmailCodeMail(
+  env: Env,
+  cfg: MailConfig,
+  to: string,
+  purpose: EmailCodePurpose,
+  code: string,
+  ttlMinutes: number,
+  siteName: string,
+): Promise<MailResult> {
+  const site = siteName || '逆行者AI'
+  const subject = purpose === 'register' ? `[${site}] 注册验证码` : purpose === 'login' ? `[${site}] 登录验证码` : `[${site}] 重置密码验证码`
+  const action = purpose === 'register' ? '注册账号' : purpose === 'login' ? '登录账号' : '重置密码'
+  const text = `你好：\n\n你正在${action}「${site}」，本次验证码为：\n\n    ${code}\n\n验证码 ${ttlMinutes} 分钟内有效，仅可使用一次。请勿将验证码告诉他人；如非本人操作，请忽略此邮件，你的账号不会受到影响。\n\n—— ${site}`
+  return sendMailNow(env, to, subject, text, cfg)
 }
 
 /* ------------------------------------------------------------------ */
@@ -463,7 +595,7 @@ export interface MaintenanceResult {
 /** 商品补货后通知订阅了到货提醒的用户（需要配置邮件服务）。 */
 export async function notifyStockAlerts(env: Env, db: D1Database, opts: { productId?: number; ctx?: Ctx } = {}): Promise<number> {
   const cfg = await mailConfig(env)
-  if (!cfg.key) return 0
+  if (!cfg.ready) return 0
   try {
     const sql = `SELECT a.id AS alert_id, a.email, p.title, p.stock, p.slug
       FROM stock_alerts a JOIN products p ON p.id = a.product_id
@@ -513,6 +645,8 @@ export async function runMaintenance(
   out.promoted = await promoteScheduledPosts(db)
   out.sessions = (await db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(nowStr).run()).meta.changes ?? 0
   out.tokens = (await db.prepare('DELETE FROM auth_tokens WHERE expires_at < ? OR used_at IS NOT NULL').bind(nowStr).run()).meta.changes ?? 0
+  // 过期或已使用的邮箱验证码留一天便于排查尝试次数，之后清理
+  await db.prepare('DELETE FROM email_codes WHERE expires_at < ?').bind(new Date(now.getTime() - 24 * 3600 * 1000).toISOString()).run()
   out.attempts = (await db.prepare('DELETE FROM login_attempts WHERE ts < ?').bind(Date.now() - 24 * 3600 * 1000).run()).meta.changes ?? 0
   out.views = (await db.prepare('DELETE FROM post_views WHERE created_at < ?').bind(new Date(now.getTime() - 120 * 24 * 3600 * 1000).toISOString()).run()).meta.changes ?? 0
   try {
