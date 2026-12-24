@@ -8,6 +8,7 @@ import {
   fmtDate,
   fmtDateTime,
   getSettings,
+  normalizeSkin,
   nowIso,
   parseTags,
   plainText,
@@ -243,6 +244,7 @@ export function registerPages(app: Hono<AppEnv>): void {
       '记录我在 AI 应用、独立开发与 Cloudflare 全家桶里的实战：能跑通的代码、踩过的坑，以及值得你花时间的工具。'
     const kicker = settings.hero_badge || "编辑的话 / EDITOR'S NOTE"
     const shopIntro = truncate(settings.shop_intro || '兑换码换积分，积分换卡密。自动发货，不接支付。', 56)
+    const skin = normalizeSkin(settings.theme_skin)
 
     return c.html(
       <Layout nonce={c.get('nonce')}
@@ -316,6 +318,90 @@ export function registerPages(app: Hono<AppEnv>): void {
             </article>
           )}
         </section>
+
+        {/* 皮肤专属的方向表达：雾蓝手帖三栏 / 沙绿工作室清单 / 淡紫小铺兑换三步与商品 */}
+        {skin === 'mist' ? (
+          <section class="pillars" aria-label="本站的三个部分">
+            <div class="pillar">
+              <h2 class="p-t">实战笔记</h2>
+              <p>AI 应用、独立开发与 Cloudflare 全家桶的踩坑记录，能跑通的代码都写在正文里。</p>
+            </div>
+            <div class="pillar">
+              <h2 class="p-t">整套源码</h2>
+              <p>把文章里验证过的做法整理成可部署的完整项目，环境、数据库与部署脚本一并交付。</p>
+            </div>
+            <div class="pillar">
+              <h2 class="p-t">兑换方式</h2>
+              <p>联系站长购买兑换码换成积分，在商城自助兑换源码授权或卡密，不接在线支付。</p>
+            </div>
+          </section>
+        ) : null}
+        {skin === 'sage' ? (
+          <section class="dir-card" aria-labelledby="dir-heading">
+            <h2 class="d-t" id="dir-heading">这里在做什么</h2>
+            <div class="dir-row">
+              <span class="dir-ico s" aria-hidden="true">写</span>
+              <div>
+                <b>实战笔记</b>
+                <span>把 AI 应用和独立开发的过程写下来，踩过的坑、能跑的代码都留在文章里。</span>
+              </div>
+            </div>
+            <div class="dir-row">
+              <span class="dir-ico c" aria-hidden="true">做</span>
+              <div>
+                <b>整套源码</b>
+                <span>文章里的做法整理成能直接部署的项目，不是片段，是完整可跑的一套。</span>
+              </div>
+            </div>
+            <div class="dir-row">
+              <span class="dir-ico d" aria-hidden="true">换</span>
+              <div>
+                <b>积分兑换</b>
+                <span>兑换码换积分，积分换源码授权或卡密，下单后自动发货，不接在线支付。</span>
+              </div>
+            </div>
+          </section>
+        ) : null}
+        {skin === 'lilac' ? (
+          <>
+            <section class="steps" aria-label="兑换流程">
+              <div class="step">
+                <span class="n" aria-hidden="true">01</span>
+                <div>
+                  <b>拿到兑换码</b>
+                  <span>联系站长购买兑换码，一个码对应固定面额积分。</span>
+                </div>
+              </div>
+              <div class="step">
+                <span class="n" aria-hidden="true">02</span>
+                <div>
+                  <b>换成积分</b>
+                  <span>在个人中心输入兑换码，积分即时到账。</span>
+                </div>
+              </div>
+              <div class="step">
+                <span class="n" aria-hidden="true">03</span>
+                <div>
+                  <b>兑换源码或卡密</b>
+                  <span>自助下单，卡密与交付内容自动出现在我的订单。</span>
+                </div>
+              </div>
+            </section>
+            {productList.length > 0 ? (
+              <section class="home-shop" aria-labelledby="home-shop-heading">
+                <div class="sec-head">
+                  <h2 id="home-shop-heading">积分好物</h2>
+                  <a class="more" href="/shop">全部商品 <span aria-hidden="true">→</span></a>
+                </div>
+                <div class="products">
+                  {productList.slice(0, 2).map((p) => (
+                    <ProductCard product={p} />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </>
+        ) : null}
 
         {/* 正文两栏 */}
         <div class="home-cols">

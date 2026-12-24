@@ -186,7 +186,8 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   seo_keywords: 'AI, 博客, 积分商城, 提示词, 教程',
   shop_intro: '用积分兑换数字好物。积分通过兑换码获得，联系站长购买兑换码后在此兑换。',
   theme_mode: 'light',      // light | dark | auto（auto = 跟随系统）
-  accent_preset: 'orange',  // orange | blue | emerald | violet | rose
+  accent_preset: 'orange',  // orange | blue | emerald | violet | rose（仅「纸上终端」皮肤生效）
+  theme_skin: 'paper',      // paper = 纸上终端 | mist = 雾蓝手帖 | sage = 沙绿工作室 | lilac = 淡紫小铺
   layout_width: 'standard', // standard | wide
   blog_layout: 'a',         // a = 对齐三列（首篇横排 + 三列等高卡片） | c = 头条大图（通栏头条 + 两列大卡）
   comments_enabled: '1',
@@ -226,6 +227,11 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
 export const THEME_MODES = ['light', 'dark', 'auto'] as const
 export const ACCENT_PRESETS = ['orange', 'blue', 'emerald', 'violet', 'rose'] as const
 export const LAYOUT_WIDTHS = ['standard', 'wide'] as const
+export const THEME_SKINS = ['paper', 'mist', 'sage', 'lilac'] as const
+export type ThemeSkin = (typeof THEME_SKINS)[number]
+export function normalizeSkin(v: string | undefined | null): ThemeSkin {
+  return (THEME_SKINS as readonly string[]).includes(v || '') ? (v as ThemeSkin) : 'paper'
+}
 
 export async function getSettings(db: D1Database): Promise<Record<string, string>> {
   const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>()

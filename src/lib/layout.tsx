@@ -1,5 +1,6 @@
 import type { FC, PropsWithChildren } from 'hono/jsx'
 import { raw } from 'hono/html'
+import { normalizeSkin } from './core'
 import type { NavCounts, User } from './core'
 import { APP_ASSET, STYLE_ASSET } from './asset-version'
 
@@ -44,11 +45,18 @@ export interface AdminLayoutProps {
   children?: any
 }
 
-const THEME_COLORS = { light: '#f3f0e8', dark: '#12100e' }
+// 浏览器工具栏颜色跟随皮肤底色
+const THEME_COLORS: Record<string, { light: string; dark: string }> = {
+  paper: { light: '#f3f0e8', dark: '#12100e' },
+  mist: { light: '#edf1f2', dark: '#11191c' },
+  sage: { light: '#f4efe7', dark: '#16130f' },
+  lilac: { light: '#f2f0f8', dark: '#141221' },
+}
 
 // Runs before first paint: resolves light/dark/auto without a flash,
 // and keeps the browser UI (meta theme-color + color-scheme) in sync.
-const THEME_BOOT = `(function(){try{var d=document.documentElement;var m=localStorage.getItem('nxz_theme')||d.getAttribute('data-theme-mode')||'light';if(m!=='light'&&m!=='dark'&&m!=='auto')m='light';var t=m==='auto'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):m;d.setAttribute('data-theme-mode',m);d.setAttribute('data-theme',t);d.style.colorScheme=t==='dark'?'dark':'light';var mm=document.querySelector('meta[name="theme-color"]');if(mm)mm.setAttribute('content',t==='dark'?'${THEME_COLORS.dark}':'${THEME_COLORS.light}');}catch(e){}})();`
+const themeBoot = (light: string, dark: string) =>
+  `(function(){try{var d=document.documentElement;var m=localStorage.getItem('nxz_theme')||d.getAttribute('data-theme-mode')||'light';if(m!=='light'&&m!=='dark'&&m!=='auto')m='light';var t=m==='auto'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):m;d.setAttribute('data-theme-mode',m);d.setAttribute('data-theme',t);d.style.colorScheme=t==='dark'?'dark':'light';var mm=document.querySelector('meta[name="theme-color"]');if(mm)mm.setAttribute('content',t==='dark'?'${dark}':'${light}');}catch(e){}})();`
 
 function navClass(active: string | undefined, key: string): string {
   return active === key ? 'active' : ''
@@ -111,6 +119,8 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
   const subtitle = settings.site_subtitle || ''
   const mode = ['light', 'dark', 'auto'].includes(settings.theme_mode) ? settings.theme_mode : 'light'
   const accent = ['orange', 'blue', 'emerald', 'violet', 'rose'].includes(settings.accent_preset) ? settings.accent_preset : 'orange'
+  const skin = normalizeSkin(settings.theme_skin)
+  const skinColors = THEME_COLORS[skin] || THEME_COLORS.paper
   const width = settings.layout_width === 'wide' ? 'wide' : 'standard'
   const base = (settings.site_url || '').replace(/\/+$/, '')
   const canonical = base && seo?.path ? `${base}${seo.path}` : ''
@@ -119,14 +129,14 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
   const rawImage = seo?.image || ''
   const ogImage = rawImage && !/^https?:\/\//i.test(rawImage) ? `${base}${rawImage.startsWith('/') ? '' : '/'}${rawImage}` : rawImage
   return (
-    <html lang="zh-CN" data-theme={mode} data-theme-mode={mode} data-accent={accent} data-width={width}>
+    <html lang="zh-CN" data-theme={mode} data-theme-mode={mode} data-accent={accent} data-skin={skin} data-width={width} data-tc-light={skinColors.light} data-tc-dark={skinColors.dark}>
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>{title ? `${title} · ${siteName}` : `${siteName} · ${subtitle}`}</title>
         <meta name="description" content={desc} />
         {settings.seo_keywords ? <meta name="keywords" content={settings.seo_keywords} /> : null}
-        <meta name="theme-color" content={mode === 'dark' ? THEME_COLORS.dark : THEME_COLORS.light} />
+        <meta name="theme-color" content={mode === 'dark' ? skinColors.dark : skinColors.light} />
         {seo?.noindex ? <meta name="robots" content="noindex, nofollow" /> : null}
         {canonical ? <link rel="canonical" href={canonical} /> : null}
         {canonical ? <meta property="og:url" content={canonical} /> : null}
@@ -140,7 +150,7 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
         <link rel="alternate" type="application/rss+xml" title={`${siteName} · RSS`} href="/rss.xml" />
         <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
         <link rel="stylesheet" href={STYLE_ASSET} />
-        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_BOOT }} />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeBoot(skinColors.light, skinColors.dark) }} />
         {seo?.jsonLd ? <script type="application/ld+json" nonce={nonce} dangerouslySetInnerHTML={{ __html: seo.jsonLd }} /> : null}
       </head>
       <body class={bodyClass}>

@@ -2417,7 +2417,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <div>
             <h1>站点设置</h1>
             <p>
-              基础信息、首页文案、主题外观、邮件服务与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'} · 邮件服务 {mail.ready ? `已配置（${mail.providerLabel}）` : '未配置'}。
+              基础信息、首页文案、主题外观、邮件服务与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 皮肤 {SKIN_LABEL[settings.theme_skin] || '纸上终端'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'} · 邮件服务 {mail.ready ? `已配置（${mail.providerLabel}）` : '未配置'}。
             </p>
           </div>
           <a class="btn ghost" href="/" target="_blank" rel="noopener">预览前台 <span aria-hidden="true">↗</span></a>
@@ -2467,6 +2467,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                         <span class="preset-chip"><i class="preset-dot p-emerald" />清新绿</span>
                         <span class="preset-chip"><i class="preset-dot p-violet" />梦幻紫</span>
                         <span class="preset-chip"><i class="preset-dot p-rose" />玫瑰红</span>
+                      </span>
+                    ) : null}
+                    {f.key === 'theme_skin' ? (
+                      <span class="preset-row" aria-hidden="true">
+                        <span class="preset-chip"><i class="preset-dot p-paper" />纸上终端</span>
+                        <span class="preset-chip"><i class="preset-dot p-mist" />雾蓝手帖</span>
+                        <span class="preset-chip"><i class="preset-dot p-sage" />沙绿工作室</span>
+                        <span class="preset-chip"><i class="preset-dot p-lilac" />淡紫小铺</span>
                       </span>
                     ) : null}
                   </label>
@@ -2594,11 +2602,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
 }
 
 const ACCENT_LABEL: Record<string, string> = { orange: '活力橙', blue: '科技蓝', emerald: '清新绿', violet: '梦幻紫', rose: '玫瑰红' }
+const SKIN_LABEL: Record<string, string> = { paper: '纸上终端', mist: '雾蓝手帖', sage: '沙绿工作室', lilac: '淡紫小铺' }
 const BLOG_LAYOUT_LABEL: Record<string, string> = { a: '对齐三列', c: '头条大图' }
 
 const SETTING_CHOICES: Record<string, string[]> = {
   theme_mode: ['light', 'dark', 'auto'],
   accent_preset: ['orange', 'blue', 'emerald', 'violet', 'rose'],
+  theme_skin: ['paper', 'mist', 'sage', 'lilac'],
   layout_width: ['standard', 'wide'],
   blog_layout: ['a', 'c'],
   mail_provider: ['resend', 'smtp'],
@@ -2651,10 +2661,23 @@ const SETTING_GROUPS: SettingGroup[] = [
   },
   {
     title: '主题外观',
-    desc: '默认主题模式、强调色与页面宽度；访客也可以用导航栏右侧按钮临时切换浅色 / 深色 / 跟随系统。',
+    desc: '界面皮肤、默认主题模式、强调色与页面宽度；访客也可以用导航栏右侧按钮临时切换浅色 / 深色 / 跟随系统。皮肤决定整站的配色、字体与首页首屏结构，「强调色」只在「纸上终端」皮肤下生效，其余三套皮肤自带配色。',
     fields: [
+      {
+        key: 'theme_skin',
+        label: '界面皮肤',
+        type: 'select',
+        options: [
+          ['paper', '纸上终端（默认 · 凭证美学，博客与商城均衡）'],
+          ['mist', '雾蓝手帖（衬线编辑排版 · 博客优先）'],
+          ['sage', '沙绿工作室（暖砂软卡 · 写 / 做 / 换均衡）'],
+          ['lilac', '淡紫小铺（软胶囊轻投影 · 商城优先）'],
+        ],
+        wide: true,
+        hint: '保存后整站立即换肤（前台、文章、商城、登录、个人中心、后台、暗色模式与移动端都已适配）；随时可切回「纸上终端」。',
+      },
       { key: 'theme_mode', label: '默认主题模式', type: 'select', options: [['light', '浅色'], ['dark', '深色'], ['auto', '跟随系统']] },
-      { key: 'accent_preset', label: '强调色', type: 'select', options: [['orange', '活力橙'], ['blue', '科技蓝'], ['emerald', '清新绿'], ['violet', '梦幻紫'], ['rose', '玫瑰红']] },
+      { key: 'accent_preset', label: '强调色（仅纸上终端）', type: 'select', options: [['orange', '活力橙'], ['blue', '科技蓝'], ['emerald', '清新绿'], ['violet', '梦幻紫'], ['rose', '玫瑰红']] },
       { key: 'layout_width', label: '页面宽度', type: 'select', options: [['standard', '标准（1080px）'], ['wide', '宽屏（1280px）']] },
       { key: 'blog_layout', label: '文章列表版面', type: 'select', options: [['a', 'A · 对齐三列（首篇横排 + 三列等高卡片）'], ['c', 'C · 头条大图（通栏头条 + 两列大卡）']], hint: '作用于 /blog 及分类、标签列表页，保存后立即生效；文章页的本文目录固定在右侧跟随。' },
     ],

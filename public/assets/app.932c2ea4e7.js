@@ -1,6 +1,13 @@
 // Small progressive enhancements: copy buttons, theme sync, error focus, search shortcut, confirm, uploads.
 (function () {
-  var THEME_COLORS = { light: '#f3f0e8', dark: '#12100e' };
+  // 颜色由服务端按当前皮肤写在 <html data-tc-light/data-tc-dark>，切皮肤后自动跟随
+  function themeColors() {
+    var r = document.documentElement;
+    return {
+      light: r.getAttribute('data-tc-light') || '#f3f0e8',
+      dark: r.getAttribute('data-tc-dark') || '#12100e',
+    };
+  }
 
   function applyTheme(theme) {
     var root = document.documentElement;
@@ -8,7 +15,8 @@
     root.setAttribute('data-theme', dark ? 'dark' : 'light');
     root.style.colorScheme = dark ? 'dark' : 'light';
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', dark ? THEME_COLORS.dark : THEME_COLORS.light);
+    var colors = themeColors();
+    if (meta) meta.setAttribute('content', dark ? colors.dark : colors.light);
   }
 
   // Copy buttons: keep the label, announce "已复制" to assistive tech.
