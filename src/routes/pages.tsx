@@ -36,7 +36,8 @@ import {
   markTokenUsed,
   recordAttempt,
   clearAttempts,
-  sendMail,
+  mailConfig,
+  sendMailNow,
   verifyTurnstile,
   visitorHash,
   deleteKeys,
@@ -1562,12 +1563,17 @@ ${items}
   app.get('/forgot', async (c) => {
     if (c.get('user')) return c.redirect('/me')
     const settings = await getSettings(c.env.DB)
+    const mail = await mailConfig(c.env)
     const { ok, err } = authNotice((k) => c.req.query(k))
     return c.html(
       <Layout nonce={c.get('nonce')} title="找回密码" settings={settings} user={null} active="login" ok={ok} err={err}>
         <div class="auth-box">
           <h1>找回密码</h1>
-          <p class="muted">输入注册邮箱，我们会发送一封包含重置链接的邮件，链接 30 分钟内有效。</p>
+          {mail.key ? (
+            <p class="muted">输入注册邮箱，我们会发送一封包含重置链接的邮件，链接 30 分钟内有效。</p>
+          ) : (
+            <p class="notice-warn" role="status">站点尚未配置邮件服务，自助找回暂不可用。请联系站长在后台「用户」里为你生成一次性重置链接。</p>
+          )}
           <form method="post" action="/forgot" class="form">
             <label>
               邮箱
@@ -1591,6 +1597,9 @@ ${items}
     const ip = clientIp(c)
     if (await overLimit(db, `forgot:${ip}`, 5, 15 * 60 * 1000)) return c.redirect(withMsg('/forgot', 'err', '操作过于频繁，请稍后再试。'))
     await recordAttempt(db, `forgot:${ip}`)
+    // 邮件服务未配置时，自助找回发不出邮件：直接告知（与邮箱是否注册无关，不泄露账号是否存在）
+    const cfg = await mailConfig(c.env)
+    if (!cfg.key) return c.redirect(withMsg('/forgot', 'err', '邮件服务尚未配置，暂时无法自助找回密码；请联系站长在后台「用户」里为你生成重置链接。'))
     const user = email ? await db.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<User>() : null
     if (user) {
       const settings = await getSettings(db)
@@ -1598,10 +1607,8 @@ ${items}
       const origin = new URL(c.req.url).origin
       const link = `${origin}/reset?token=${encodeURIComponent(raw)}`
       const text = `你好，${user.nickname || user.email}：\n\n我们收到了重置「${settings.site_name || '逆行者AI'}」账号密码的请求。\n请在 30 分钟内打开以下链接设置新密码：\n\n${link}\n\n如果这不是你本人操作，请忽略此邮件，你的密码不会被修改。`
-      if (c.env.RESEND_API_KEY) {
-        await sendMail(c.env, user.email, `[${settings.site_name || '逆行者AI'}] 重置密码`, text, waitCtx(c))
-      }
-      await audit(db, user, 'password_reset_request', `user:${user.id}`, c.env.RESEND_API_KEY ? 'mail queued' : 'mail not configured', ip)
+      const mail = await sendMailNow(c.env, user.email, `[${settings.site_name || '逆行者AI'}] 重置密码`, text, cfg)
+      await audit(db, user, 'password_reset_request', `user:${user.id}`, mail.ok ? `mail sent to ${user.email}` : `mail failed: ${mail.error}`, ip)
     }
     return c.redirect(withMsg('/forgot', 'ok', '如果该邮箱已注册，我们已发送重置链接，请查收邮件（30 分钟内有效）。'))
   })

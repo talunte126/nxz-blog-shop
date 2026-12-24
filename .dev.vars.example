@@ -3,3 +3,8 @@ SETUP_KEY=local-dev-setup-key-change-me
 SITE_URL=http://127.0.0.1:8787
 # Optional: static bearer token for MCP (in addition to keys created in admin).
 # MCP_API_KEY=nxz_xxx
+# Optional: email (Resend). Can also be configured in admin → 站点设置 → 邮件服务 (takes priority over env).
+# RESEND_API_KEY=re_xxxxxxxxxxxx
+# MAIL_FROM=逆行者AI <noreply@your-domain>
+# NOTIFY_EMAIL=you@example.com
+# NOTIFY_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx

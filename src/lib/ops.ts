@@ -1,6 +1,6 @@
 import type { D1Database } from '@cloudflare/workers-types'
 import type { Env, User } from './core'
-import { bjDay, nowIso, randomString, sha256Hex, str } from './core'
+import { bjDay, getSettings, nowIso, randomString, sha256Hex, str } from './core'
 
 type Ctx = { waitUntil?: (p: Promise<unknown>) => void } | undefined
 
@@ -64,15 +64,75 @@ async function deliver(env: Env, ctx: Ctx, tasks: Promise<unknown>[]): Promise<v
   }
 }
 
-export async function sendMail(env: Env, to: string, subject: string, text: string, ctx?: Ctx): Promise<boolean> {
-  if (!env.RESEND_API_KEY || !to) return false
-  const from = env.MAIL_FROM || '逆行者AI <onboarding@resend.dev>'
+export interface MailConfig {
+  /** Resend API Key（后台设置优先，其次 Worker 环境变量） */
+  key: string
+  from: string
+  /** 管理员通知邮箱 */
+  notify: string
+  /** 管理员通知 Webhook（企业微信 / 飞书 / 钉钉机器人） */
+  webhook: string
+  /** 配置来源：settings=后台设置（或后台+环境变量混合）、env=仅环境变量、none=未配置 */
+  source: 'settings' | 'env' | 'none'
+}
+
+/** 读取邮件配置：后台「站点设置 → 邮件服务」优先，留空则回退到 Worker 环境变量。 */
+export async function mailConfig(env: Env): Promise<MailConfig> {
+  let s: Record<string, string> = {}
+  try {
+    if (env.DB) s = await getSettings(env.DB)
+  } catch {
+    // 数据库不可用时退回环境变量
+  }
+  const pick = (dbVal: string | undefined, envVal: string | undefined) => (str(dbVal).trim() || str(envVal).trim())
+  const key = pick(s.mail_resend_key, env.RESEND_API_KEY)
+  const from = pick(s.mail_from, env.MAIL_FROM) || '逆行者AI <onboarding@resend.dev>'
+  const notify = pick(s.notify_email, env.NOTIFY_EMAIL)
+  const webhook = pick(s.notify_webhook, env.NOTIFY_WEBHOOK)
+  const fromDb = !!(str(s.mail_resend_key).trim() || str(s.mail_from).trim() || str(s.notify_email).trim() || str(s.notify_webhook).trim())
+  const source: MailConfig['source'] = !key && !notify && !webhook ? 'none' : fromDb ? 'settings' : 'env'
+  return { key, from, notify, webhook, source }
+}
+
+export interface MailResult {
+  ok: boolean
+  error: string
+}
+
+/** 真正发出并等待 Resend 响应，用于后台「发送测试邮件」和需要结果的场景。 */
+export async function sendMailNow(env: Env, to: string, subject: string, text: string, cfg?: MailConfig): Promise<MailResult> {
+  const conf = cfg || (await mailConfig(env))
+  if (!conf.key) return { ok: false, error: '未配置 Resend API Key' }
+  if (!to) return { ok: false, error: '收件人为空' }
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${conf.key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from: conf.from, to: [to], subject, text }),
+    })
+    if (res.ok) return { ok: true, error: '' }
+    let detail = ''
+    try {
+      const j = (await res.json()) as { message?: string; error?: string }
+      detail = str(j.message || j.error)
+    } catch {
+      detail = ''
+    }
+    return { ok: false, error: `Resend 返回 ${res.status}${detail ? '：' + detail : ''}` }
+  } catch (e) {
+    return { ok: false, error: `网络错误：${(e as Error)?.message || e}` }
+  }
+}
+
+export async function sendMail(env: Env, to: string, subject: string, text: string, ctx?: Ctx, cfg?: MailConfig): Promise<boolean> {
+  const conf = cfg || (await mailConfig(env))
+  if (!conf.key || !to) return false
   const p = fetch('https://api.resend.com/emails', {
     method: 'POST',
-    headers: { authorization: `Bearer ${env.RESEND_API_KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ from, to: [to], subject, text }),
+    headers: { authorization: `Bearer ${conf.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ from: conf.from, to: [to], subject, text }),
   })
-    .then(() => true)
+    .then((res) => res.ok)
     .catch(() => false)
   if (ctx && typeof ctx.waitUntil === 'function') {
     ctx.waitUntil(p)
@@ -83,11 +143,12 @@ export async function sendMail(env: Env, to: string, subject: string, text: stri
 
 /** Notify the site admin (email + webhook). Safe no-op when nothing is configured. */
 export async function notifyAdmin(env: Env, subject: string, text: string, ctx?: Ctx): Promise<void> {
+  const cfg = await mailConfig(env)
   const tasks: Promise<unknown>[] = []
-  if (env.RESEND_API_KEY && env.NOTIFY_EMAIL) tasks.push(sendMail(env, env.NOTIFY_EMAIL, subject, text))
-  if (env.NOTIFY_WEBHOOK) {
+  if (cfg.key && cfg.notify) tasks.push(sendMail(env, cfg.notify, subject, text, undefined, cfg))
+  if (cfg.webhook) {
     tasks.push(
-      fetch(env.NOTIFY_WEBHOOK, {
+      fetch(cfg.webhook, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ subject, msgtype: 'text', text_content: text, text: { content: `${subject}\n${text}` } }),
@@ -399,16 +460,17 @@ export interface MaintenanceResult {
   alertsNotified?: number
 }
 
-/** 商品补货后通知订阅了到货提醒的用户（需要配置 RESEND_API_KEY）。 */
+/** 商品补货后通知订阅了到货提醒的用户（需要配置邮件服务）。 */
 export async function notifyStockAlerts(env: Env, db: D1Database, opts: { productId?: number; ctx?: Ctx } = {}): Promise<number> {
-  if (!env.RESEND_API_KEY) return 0
+  const cfg = await mailConfig(env)
+  if (!cfg.key) return 0
   try {
     const sql = `SELECT a.id AS alert_id, a.email, p.title, p.stock, p.slug
       FROM stock_alerts a JOIN products p ON p.id = a.product_id
       WHERE a.notified_at IS NULL AND p.status = 'active' AND (p.stock = -1 OR p.stock > 0)${opts.productId ? ' AND p.id = ?' : ''}
       ORDER BY a.id LIMIT 200`
     const stmt = opts.productId ? db.prepare(sql).bind(opts.productId) : db.prepare(sql)
-    const { results } = await stmt.all<{ alert_id: number; email: string; title: string; slug: string }>()
+    const { results } = await stmt.all<{ alert_id: number; email: string; title: string; stock: number; slug: string }>()
     let n = 0
     for (const r of results ?? []) {
       const sent = await sendMail(
@@ -417,6 +479,7 @@ export async function notifyStockAlerts(env: Env, db: D1Database, opts: { produc
         `[逆行者AI] 你关注的好物补货了：${r.title}`,
         `你好：\n\n你订阅的「${r.title}」已经补货，现在可以兑换了。\n\n商品页：/shop/${encodeURIComponent(r.slug)}\n\n—— 逆行者AI`,
         opts.ctx,
+        cfg,
       )
       if (sent) {
         await db.prepare('UPDATE stock_alerts SET notified_at = ? WHERE id = ?').bind(nowIso(), r.alert_id).run()

@@ -719,10 +719,62 @@ try {
   const user2d = client(base)
   r = await user2d.req('/login', { method: 'POST', form: { email: 'invitee@test.com', password: 'resetpass123' } })
   check(r.status === 302 && r.location.startsWith('/login/2fa'), '重置后的新密码可登录（进入 2FA）')
+  // 邮件服务未配置：找回密码直接提示联系站长，不生成令牌；对存在/不存在的邮箱提示完全一致（防枚举）
   r = await anon.req('/forgot', { method: 'POST', form: { email: 'user@test.com' } })
-  check(r.status === 302 && r.location.startsWith('/forgot?ok=') && !!db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset'").get(u.id), '忘记密码生成重置令牌且统一提示（未配置邮件时不返回链接）')
+  check(
+    r.status === 302 && r.location.startsWith('/forgot?err=') && !db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset'").get(u.id),
+    '邮件服务未配置时忘记密码提示联系站长且不生成重置令牌',
+  )
+  const forgotNoMailLoc = r.location
   r = await anon.req('/forgot', { method: 'POST', form: { email: 'nobody@test.com' } })
-  check(r.status === 302 && r.location.startsWith('/forgot?ok='), '忘记密码对不存在的邮箱也返回统一提示（防枚举）')
+  check(r.status === 302 && r.location === forgotNoMailLoc, '忘记密码对不存在的邮箱返回与已注册邮箱完全一致的提示（防枚举）')
+
+  // ===== 12m-2. 后台「邮件服务」设置：保存 / 掩码回显 / 留空保持 / 清除 / 非法值 / 测试邮件入口 =====
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && r.text.includes('邮件服务') && r.text.includes('Resend API Key') && r.text.includes('邮件服务 未配置'), '设置页新增「邮件服务」分组并显示未配置状态')
+  check(r.text.includes('name="mail_resend_key"') && r.text.includes('name="mail_from"') && r.text.includes('name="notify_email"') && r.text.includes('name="notify_webhook"'), '设置页包含 Resend Key、发件人、通知邮箱、Webhook 四项')
+  check(r.text.includes('发送测试邮件') && r.text.includes('disabled'), '未配置邮件服务时「发送测试邮件」按钮为禁用状态')
+  r = await admin.req('/admin/system')
+  check(r.status === 200 && r.text.includes('id="mail"') && r.text.includes('未配置邮件服务'), '系统页展示邮件服务未配置状态与影响说明')
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'x@example.com' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('err='), '未配置邮件服务时发送测试邮件被拒绝')
+
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_resend_key: 'not-a-key', mail_from: '逆行者AI <noreply@example.com>' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('err=') && !(db.prepare("SELECT value FROM settings WHERE key='mail_resend_key'").get()?.value), '非 re_ 开头的 Resend Key 保存被拒绝')
+
+  r = await admin.req('/admin/settings', {
+    method: 'POST',
+    form: { mail_resend_key: 're_test_key_abc123', mail_from: '逆行者AI <noreply@example.com>', notify_email: 'notify@example.com', notify_webhook: 'https://example.com/hook?key=SECRET123' },
+  })
+  const kv = (k) => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value || ''
+  check(r.status === 302 && r.location.startsWith('/admin/settings?ok=') && kv('mail_resend_key') === 're_test_key_abc123' && kv('mail_from') === '逆行者AI <noreply@example.com>' && kv('notify_email') === 'notify@example.com', '后台保存邮件服务配置（Key / 发件人 / 通知邮箱）')
+
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && !r.text.includes('re_test_key_abc123') && r.text.includes('已保存（留空保持不变）') && r.text.includes('邮件服务 已配置'), '保存后设置页不回显 Resend Key，仅显示「已保存」占位与输入框')
+  check(r.text.includes('逆行者AI &lt;noreply@example.com&gt;') || r.text.includes('逆行者AI <noreply@example.com>'), '发件人与通知邮箱普通回显')
+  r = await admin.req('/admin/system')
+  check(r.status === 200 && r.text.includes('已配置') && r.text.includes('noreply@example.com') && r.text.includes('notify@example.com') && !r.text.includes('SECRET123'), '系统页显示邮件已配置、发件人/通知邮箱，Webhook 密钥脱敏')
+
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_resend_key: '', mail_from: '逆行者AI <noreply@example.com>' } })
+  check(r.status === 302 && kv('mail_resend_key') === 're_test_key_abc123', 'Key 输入框留空保存时保持原 Key 不变')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_resend_key: '', mail_resend_key_clear: '1' } })
+  check(r.status === 302 && kv('mail_resend_key') === '', '勾选「清除已保存的 Key」后清空邮件 Key')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_from: '', notify_email: '', notify_webhook: '' } })
+  check(r.status === 302 && kv('mail_from') === '' && kv('notify_email') === '' && kv('notify_webhook') === '', '清空邮件服务其余字段')
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && r.text.includes('邮件服务 未配置') && !r.text.includes('已保存（留空保持不变）'), '清除后设置页回到未配置状态')
+
+  // 配置了 Key 后：非法收件人直接被拦下（不会真的请求 Resend）
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_resend_key: 're_test_key_abc123' } })
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'not-an-email' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('err=') && decodeURIComponent(r.location).includes('收件邮箱格式不正确'), '测试邮件收件邮箱格式错误被拦截')
+  r = await admin.req('/admin/settings/test-mail', { method: 'POST', form: { to: 'ok@example.com' } })
+  check(r.status === 302 && (decodeURIComponent(r.location).includes('err=') || decodeURIComponent(r.location).includes('ok=')), '测试邮件接口返回明确的成功或失败结果（不会 500）')
+  check(!!db.prepare("SELECT id FROM audit_logs WHERE action='mail_test' ORDER BY id DESC LIMIT 1").get(), '测试邮件发送写入审计日志 mail_test')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { mail_resend_key: '', mail_resend_key_clear: '1' } })
+  check(r.status === 302 && kv('mail_resend_key') === '', '测试后清理邮件 Key')
+  r = await admin.req('/forgot', { method: 'POST', form: { email: 'user@test.com' } })
+  check(r.status === 302 && r.location.startsWith('/forgot?err=') && !db.prepare("SELECT id FROM auth_tokens WHERE user_id=? AND type='reset'").get(u.id), '清除 Key 后忘记密码再次提示联系站长且不生成令牌')
 
   // ===== 12n. 订单退款 / 导出 / 审计 / 运维 / 到货提醒 / 图片 alt =====
   r = await admin.req('/admin/orders')

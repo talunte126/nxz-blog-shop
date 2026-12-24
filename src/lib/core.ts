@@ -189,6 +189,11 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   invitee_reward: '10',
   low_stock_threshold: '3',
   backup_keep_days: '7',
+  // 邮件服务（后台「站点设置 → 邮件服务」可改；留空时回退到 Worker 环境变量 RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK）
+  mail_resend_key: '',
+  mail_from: '',
+  notify_email: '',
+  notify_webhook: '',
   about_text:
     '逆行者AI 是一个个人技术博客与积分商城：记录 AI 应用、独立开发与 Cloudflare 全家桶的实战经验，同时用积分兑换精选数字好物。\n\n积分通过兑换码获得，不接入在线支付；兑换码可在个人中心兑换为积分，再用于兑换商品。',
   shipping_text:

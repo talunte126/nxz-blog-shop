@@ -39,7 +39,8 @@ import {
   parseDatetimeLocal,
   runBackup,
   runMaintenance,
-  sendMail,
+  mailConfig,
+  sendMailNow,
 } from '../lib/ops'
 
 /** Request-scoped helpers for admin routes. */
@@ -1550,18 +1551,20 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .first<Order & { email: string | null }>()
     if (!order) return c.notFound()
     if (!order.email) return c.redirect(withMsg(back, 'err', '订单用户没有邮箱，无法补发'))
-    if (!c.env.RESEND_API_KEY) return c.redirect(withMsg(back, 'err', '未配置邮件服务（RESEND_API_KEY），无法补发；可直接展开交付内容复制给用户'))
+    const cfg = await mailConfig(c.env)
+    if (!cfg.key) return c.redirect(withMsg(back, 'err', '未配置邮件服务，无法补发；请先到「站点设置 → 邮件服务」填写 Resend API Key，或直接展开交付内容复制给用户'))
     const settings = await getSettings(db)
     const site = settings.site_name || '逆行者AI'
     const siteUrl = settings.site_url || new URL(c.req.url).origin
-    await sendMail(
+    const mail = await sendMailNow(
       c.env,
       order.email,
       `[${site}] 订单补发：${order.product_title}`,
       `你好：\n\n这是你在${site}兑换订单的补发通知。\n\n订单号：${order.order_no}\n商品：${order.product_title}\n积分：${order.points_cost}\n\n交付内容：\n${order.delivery_content}\n\n查看订单：${siteUrl}/me\n\n—— ${site}`,
-      ctxOf(c),
+      cfg,
     )
     await audit(db, c.get('user') as User, 'order_resend', order.order_no, order.email, ipOf(c))
+    if (!mail.ok) return c.redirect(withMsg(back, 'err', `补发失败：${mail.error}；可直接展开交付内容复制给用户`))
     return c.redirect(withMsg(back, 'ok', `已向 ${order.email} 补发订单 ${order.order_no} 的交付内容`))
   })
 
@@ -2151,6 +2154,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/system', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const mail = await mailConfig(c.env)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const bucket = c.env.IMAGES
     let dbBackups: Array<{ key: string; size: number; uploaded: string }> = []
@@ -2229,6 +2233,29 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                 </table>
               </div>
             ) : null}
+          </section>
+
+          <section class="adm-card" id="mail">
+            <div class="adm-card-head">
+              <h2>邮件服务</h2>
+              {mail.key ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
+            </div>
+            <p class="muted small">
+              用于找回密码（自助邮件重置）、订单补发、到货提醒与管理员通知（新订单 / 低库存 / 兑换码临期）。
+            </p>
+            {mail.key ? (
+              <ul class="kv-list">
+                <li><span class="muted">发件人</span><code>{mail.from}</code></li>
+                <li><span class="muted">管理员通知邮箱</span>{mail.notify ? <code>{mail.notify}</code> : <span class="muted">未设置（不发提醒邮件）</span>}</li>
+                <li><span class="muted">通知 Webhook</span>{mail.webhook ? <code>{mail.webhook.replace(/([?&](?:key|access_token|token|sign)=)[^&]+/i, '$1***')}</code> : <span class="muted">未设置</span>}</li>
+                <li><span class="muted">配置来源</span>{mail.source === 'settings' ? '后台设置（站点设置 → 邮件服务）' : 'Worker 环境变量'}</li>
+              </ul>
+            ) : (
+              <p class="empty">未配置邮件服务：访客无法自助找回密码（会提示联系站长），也不会发送到货提醒与管理员通知。</p>
+            )}
+            <div class="inline-actions">
+              <a class="btn ghost btn-sm" href="/admin/settings#mail">前往「站点设置 → 邮件服务」配置</a>
+            </div>
           </section>
 
           <section class="adm-card" id="orphans">
@@ -2374,6 +2401,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   app.get('/admin/settings', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const mail = await mailConfig(c.env)
+    const me = c.get('user') as User
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const modeLabel: Record<string, string> = { light: '浅色', dark: '深色', auto: '跟随系统' }
     return c.html(
@@ -2382,14 +2411,14 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <div>
             <h1>站点设置</h1>
             <p>
-              基础信息、首页文案、主题外观与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'}。
+              基础信息、首页文案、主题外观、邮件服务与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'} · 邮件服务 {mail.key ? '已配置' : '未配置'}。
             </p>
           </div>
           <a class="btn ghost" href="/" target="_blank" rel="noopener">预览前台 <span aria-hidden="true">↗</span></a>
         </div>
         <form method="post" action="/admin/settings" class="form settings-form">
           {SETTING_GROUPS.map((g) => (
-            <section class="card settings-section">
+            <section class="card settings-section" id={g.title === '邮件服务' ? 'mail' : undefined}>
               <h2>{g.title}</h2>
               {g.desc ? <p class="muted small">{g.desc}</p> : null}
               <div class="settings-grid">
@@ -2404,6 +2433,23 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                           <option value={val} selected={settings[f.key] === val}>{text}</option>
                         ))}
                       </select>
+                    ) : f.type === 'password' ? (
+                      <>
+                        <input
+                          type="password"
+                          name={f.key}
+                          value=""
+                          placeholder={settings[f.key] ? '已保存（留空保持不变）' : f.placeholder || ''}
+                          autocomplete="new-password"
+                          spellcheck={false}
+                        />
+                        {settings[f.key] ? (
+                          <span class="key-saved">
+                            <span class="badge ok">已保存</span>
+                            <span class="key-clear"><input type="checkbox" name={`${f.key}_clear`} value="1" /> 清除已保存的 {f.label}</span>
+                          </span>
+                        ) : null}
+                      </>
                     ) : (
                       <input type={f.type === 'url' ? 'url' : 'text'} name={f.key} value={settings[f.key] || ''} placeholder={f.placeholder || ''} autocomplete="off" />
                     )}
@@ -2424,9 +2470,21 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           ))}
           <div>
             <button class="btn" type="submit">保存全部设置</button>
-            <span class="muted small hint-inline">保存后立即在整站生效（主题、强调色、布局宽度无需重新部署）。</span>
+            <span class="muted small hint-inline">保存后立即在整站生效（主题、强调色、布局宽度、邮件服务无需重新部署）。</span>
           </div>
         </form>
+        <section class="card settings-section mail-test">
+          <h2>测试邮件</h2>
+          <p class="muted small">
+            邮件服务状态：{mail.key ? <span class="badge ok">已配置</span> : <span class="badge bad">未配置</span>}
+            {mail.key ? ` · 发件人 ${mail.from}${mail.notify ? ` · 管理员通知 ${mail.notify}` : ''} · 来源：${mail.source === 'settings' ? '后台设置' : 'Worker 环境变量'}` : ' · 请先填写 Resend API Key 并点击上方「保存全部设置」'}
+          </p>
+          <form method="post" action="/admin/settings/test-mail" class="inline-form">
+            <input type="email" name="to" value={mail.notify || me.email} placeholder="收件邮箱" aria-label="测试邮件收件人" autocomplete="email" required />
+            <button class="btn ghost" type="submit" disabled={!mail.key}>发送测试邮件</button>
+          </form>
+          <p class="muted small">会立即调用 Resend 并显示结果；未验证发件域名时 Resend 只允许发到账号注册邮箱。保存设置后再测试，以免用到旧 Key。</p>
+        </section>
       </AdminLayout>,
     )
   })
@@ -2435,9 +2493,18 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const form = await c.req.parseBody()
     const values: Record<string, string> = {}
-    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp'])
+    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp', 'mail_from', 'notify_email', 'notify_webhook'])
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (!(key in form)) continue
+      if (key === 'mail_resend_key') {
+        // 密钥不回显：勾选清除才清空，留空表示保持原值
+        if (form[`${key}_clear`]) values[key] = ''
+        else {
+          const v = str(form[key]).trim().slice(0, 400)
+          if (v) values[key] = v
+        }
+        continue
+      }
       let v = str(form[key]).slice(0, 2000)
       const allowed = SETTING_CHOICES[key]
       if (allowed) {
@@ -2447,10 +2514,43 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       }
       values[key] = v
     }
+    if (values.mail_resend_key && !/^re_[A-Za-z0-9_\-]+$/.test(values.mail_resend_key)) {
+      return c.redirect(withMsg('/admin/settings', 'err', 'Resend API Key 一般以 re_ 开头，请检查是否粘贴完整；本次未保存'))
+    }
     await saveSettings(c.env.DB, values)
     await bumpCacheVersion(c.env.DB)
-    await audit(c.env.DB, c.get('user') as User, 'settings_save', 'settings', Object.keys(values).join(','), ipOf(c))
+    await audit(c.env.DB, c.get('user') as User, 'settings_save', 'settings', Object.keys(values).map((k) => (k === 'mail_resend_key' ? 'mail_resend_key(已更新)' : k)).join(','), ipOf(c))
     return c.redirect(withMsg('/admin/settings', 'ok', '设置已保存，已即时生效'))
+  })
+
+  app.post('/admin/settings/test-mail', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const cfg = await mailConfig(c.env)
+    if (!cfg.key) return c.redirect(withMsg('/admin/settings', 'err', '邮件服务未配置：请先填写 Resend API Key 并点击「保存全部设置」'))
+    const me = c.get('user') as User
+    const to = str(form.to).trim().slice(0, 200) || cfg.notify || me.email
+    if (!to || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return c.redirect(withMsg('/admin/settings', 'err', '测试收件邮箱格式不正确'))
+    const settings = await getSettings(db)
+    const site = settings.site_name || '逆行者AI'
+    const r = await sendMailNow(
+      c.env,
+      to,
+      `[${site}] 测试邮件`,
+      `这是一封来自「${site}」后台的测试邮件。\n\n收到它说明邮件服务已可用：\n- 发件人：${cfg.from}\n- 配置来源：${cfg.source === 'settings' ? '后台设置' : 'Worker 环境变量'}\n- 发送时间：${new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}\n\n—— ${site}`,
+      cfg,
+    )
+    await audit(db, me, 'mail_test', to, r.ok ? 'ok' : r.error, ipOf(c))
+    return c.redirect(
+      withMsg(
+        '/admin/settings',
+        r.ok ? 'ok' : 'err',
+        r.ok
+          ? `测试邮件已发送到 ${to}，请查收（若发件人仍是 onboarding@resend.dev，只能发到 Resend 账号注册邮箱）`
+          : `测试邮件发送失败：${r.error}`,
+      ),
+    )
   })
 }
 
@@ -2467,7 +2567,7 @@ const SETTING_CHOICES: Record<string, string[]> = {
 interface SettingField {
   key: string
   label: string
-  type?: 'text' | 'textarea' | 'select' | 'url'
+  type?: 'text' | 'textarea' | 'select' | 'url' | 'password'
   rows?: number
   wide?: boolean
   placeholder?: string
@@ -2534,6 +2634,16 @@ const SETTING_GROUPS: SettingGroup[] = [
       { key: 'invitee_reward', label: '被邀请人奖励积分' },
       { key: 'low_stock_threshold', label: '低库存提醒阈值', hint: '可售库存小于等于该值时邮件 / Webhook 提醒管理员' },
       { key: 'backup_keep_days', label: '数据库备份保留天数', hint: '1–90 天，每天北京时间 03:00 自动备份到 R2' },
+    ],
+  },
+  {
+    title: '邮件服务',
+    desc: '用于找回密码、订单补发、到货提醒与管理员通知。填写 Resend API Key 后即可发信；全部留空时回退到 Worker 环境变量（RESEND_API_KEY / MAIL_FROM / NOTIFY_EMAIL / NOTIFY_WEBHOOK）。',
+    fields: [
+      { key: 'mail_resend_key', label: 'Resend API Key', type: 'password', placeholder: 're_xxxxxxxxxxxxxxxx', hint: '在 resend.com → API Keys 创建；保存后不再回显，留空表示保持已保存的 Key 不变' },
+      { key: 'mail_from', label: '发件人', placeholder: '逆行者AI <noreply@你的域名>', hint: '格式「名称 <邮箱>」；不填默认 onboarding@resend.dev（只能发到 Resend 账号注册邮箱，域名验证后可发任意邮箱）' },
+      { key: 'notify_email', label: '管理员通知邮箱', placeholder: 'you@example.com', hint: '新订单、低库存、兑换码临期等提醒发到这里；留空则不发提醒邮件' },
+      { key: 'notify_webhook', label: '通知 Webhook（可选）', type: 'url', placeholder: 'https://qyapi.weixin.qq.com/…', hint: '支持企业微信 / 飞书 / 钉钉群机器人，POST JSON：{subject, msgtype, text_content, text}' },
     ],
   },
   {
