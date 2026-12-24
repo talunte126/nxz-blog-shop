@@ -181,6 +181,7 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   theme_mode: 'light',      // light | dark | auto（auto = 跟随系统）
   accent_preset: 'orange',  // orange | blue | emerald | violet | rose
   layout_width: 'standard', // standard | wide
+  blog_layout: 'a',         // a = 对齐三列（首篇横排 + 三列等高卡片） | c = 头条大图（通栏头条 + 两列大卡）
   comments_enabled: '1',
   comments_auto_approve: '0',
   checkin_points: '5',

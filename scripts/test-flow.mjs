@@ -343,6 +343,23 @@ try {
   check(db.prepare("SELECT value FROM settings WHERE key='theme_mode'").get().value === 'dark', '非法主题值被忽略（不覆盖原值）')
   await admin.req('/admin/settings', { method: 'POST', form: { theme_mode: 'light', accent_preset: 'orange', layout_width: 'standard', logo_mark: '逆', hero_badge: '逆行者AI · 博客 + 积分商城', site_url: '' } })
 
+  // 12d-2. 博客列表版面：后台可在 A 对齐三列 / C 头条大图之间切换
+  r = await admin.req('/admin/settings')
+  check(r.status === 200 && r.text.includes('文章列表版面') && r.text.includes('文章列表 对齐三列'), '站点设置页提供文章列表版面选项')
+  r = await anon.req('/blog')
+  check(r.status === 200 && r.text.includes('blog-feed feed-a') && r.text.includes('data-blog-layout="a"') && !r.text.includes('blog-feed feed-c'), '博客列表默认渲染 A 对齐三列版面')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { blog_layout: 'c' } })
+  check(r.status === 302 && db.prepare("SELECT value FROM settings WHERE key='blog_layout'").get().value === 'c', '文章列表版面切换为 C 头条大图')
+  r = await anon.req('/blog')
+  check(r.text.includes('blog-feed feed-c') && r.text.includes('data-blog-layout="c"') && r.text.includes('post-card post-hero'), '前台切换到 C 头条大图（首篇通栏头条）')
+  r = await anon.req('/tag/AI')
+  check(r.text.includes('blog-feed feed-c'), '标签列表页同步使用所选版面')
+  r = await admin.req('/admin/settings', { method: 'POST', form: { blog_layout: 'x' } })
+  check(db.prepare("SELECT value FROM settings WHERE key='blog_layout'").get().value === 'c', '非法版面值被忽略（不覆盖原值）')
+  await admin.req('/admin/settings', { method: 'POST', form: { blog_layout: 'a' } })
+  r = await anon.req('/blog')
+  check(r.text.includes('blog-feed feed-a') && !r.text.includes('blog-feed feed-c'), '文章列表版面切回 A 对齐三列')
+
   // 12e. 文章分类：后台 CRUD / 文章归类 / 前台筛选 / MCP
   r = await admin.req('/admin/categories/save', { method: 'POST', form: { name: 'AI 实战', slug: 'ai-practice', description: 'AI 工具实战记录', sort: '10' } })
   check(r.status === 302 && r.location.includes('ok='), '后台创建文章分类成功')
@@ -492,7 +509,8 @@ try {
   check(!!tocPost && tocPost.status === 'published', '创建带目录与代码块的文章')
   r = await anon.req('/blog/toc-post')
   check(r.status === 200 && r.text.includes('application/ld+json') && r.text.includes('"@type":"Article"') && r.text.includes('BreadcrumbList'), '文章页输出 JSON-LD 结构化数据')
-  check(r.text.includes('class="toc"') && r.text.includes('toc-l2') && r.text.includes('本文目录'), '文章含多个二级标题时渲染目录')
+  check(r.text.includes('class="toc-rail"') && r.text.includes('toc-rail-in') && r.text.includes('toc-l2') && r.text.includes('本文目录') && r.text.includes('class="toc toc-mobile"'), '文章含多个二级标题时渲染右侧跟随目录与窄屏折叠目录')
+  check(r.text.includes('article-layout') && r.text.includes('container main article-main') && r.text.indexOf('class="toc-rail"') > r.text.indexOf('class="prose"'), '目录移到 article 之外的右侧栏（不再插在正文流里）')
   check(r.text.includes('class="codeblock"') && r.text.includes('codeblock-copy') && r.text.includes('data-copy-code="1"') && r.text.includes('tok-k') && r.text.includes('tok-n') && r.text.includes('tok-c'), 'Markdown 代码块渲染语言条、复制按钮与高亮 token')
   const viewsBefore = db.prepare('SELECT views FROM posts WHERE id=?').get(tocPost.id).views
   await anon.req('/blog/toc-post')
@@ -505,6 +523,8 @@ try {
   check(r.status === 200 && r.text.includes('pager-nums') && r.text.includes('第 1 /'), '文章超过 9 篇时显示页码分页')
   r = await anon.req('/blog?page=2')
   check(r.status === 200 && r.text.includes('第 2 / 2 页') && r.text.includes('btn btn-sm current'), '博客第 2 页可访问并高亮当前页')
+  r = await anon.req('/blog')
+  check((r.text.match(/class="post-card/g) || []).length === 9 && r.text.includes('post-card post-lead') && r.text.includes('post-card post-wide'), '9 篇文章按 A 版面排满 3 行（首篇主卡 2 列 + 其余 3 列 + 末篇通栏补位）')
 
   // ===== 12j. 草稿预览 / 版本历史 / 定时发布 =====
   r = await admin.req('/admin/posts/save', { method: 'POST', form: { title: '待预览的草稿', content: '预览正文 **机密**', status: 'draft', slug: 'preview-draft' } })

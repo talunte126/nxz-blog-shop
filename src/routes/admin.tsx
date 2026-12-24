@@ -2382,7 +2382,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
           <div>
             <h1>站点设置</h1>
             <p>
-              基础信息、首页文案、主题外观与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局。
+              基础信息、首页文案、主题外观与 SEO。当前主题：{modeLabel[settings.theme_mode] || '浅色'} · 强调色 {ACCENT_LABEL[settings.accent_preset] || '活力橙'} · {settings.layout_width === 'wide' ? '宽屏' : '标准'}布局 · 文章列表 {BLOG_LAYOUT_LABEL[settings.blog_layout] || '对齐三列'}。
             </p>
           </div>
           <a class="btn ghost" href="/" target="_blank" rel="noopener">预览前台 <span aria-hidden="true">↗</span></a>
@@ -2455,11 +2455,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
 }
 
 const ACCENT_LABEL: Record<string, string> = { orange: '活力橙', blue: '科技蓝', emerald: '清新绿', violet: '梦幻紫', rose: '玫瑰红' }
+const BLOG_LAYOUT_LABEL: Record<string, string> = { a: '对齐三列', c: '头条大图' }
 
 const SETTING_CHOICES: Record<string, string[]> = {
   theme_mode: ['light', 'dark', 'auto'],
   accent_preset: ['orange', 'blue', 'emerald', 'violet', 'rose'],
   layout_width: ['standard', 'wide'],
+  blog_layout: ['a', 'c'],
 }
 
 interface SettingField {
@@ -2508,6 +2510,7 @@ const SETTING_GROUPS: SettingGroup[] = [
       { key: 'theme_mode', label: '默认主题模式', type: 'select', options: [['light', '浅色'], ['dark', '深色'], ['auto', '跟随系统']] },
       { key: 'accent_preset', label: '强调色', type: 'select', options: [['orange', '活力橙'], ['blue', '科技蓝'], ['emerald', '清新绿'], ['violet', '梦幻紫'], ['rose', '玫瑰红']] },
       { key: 'layout_width', label: '页面宽度', type: 'select', options: [['standard', '标准（1080px）'], ['wide', '宽屏（1280px）']] },
+      { key: 'blog_layout', label: '文章列表版面', type: 'select', options: [['a', 'A · 对齐三列（首篇横排 + 三列等高卡片）'], ['c', 'C · 头条大图（通栏头条 + 两列大卡）']], hint: '作用于 /blog 及分类、标签列表页，保存后立即生效；文章页的本文目录固定在右侧跟随。' },
     ],
   },
   {

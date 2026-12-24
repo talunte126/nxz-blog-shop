@@ -700,6 +700,7 @@ ${items}
     const pageTitle = tag ? `标签：${tag}` : activeCat ? `分类：${activeCat.name}` : '博客'
     const seoDesc = tag ? `标签 #${tag} 下的全部文章` : activeCat ? activeCat.description || `${activeCat.name} 分类下的全部文章` : undefined
     const pagerParams = dedicated ? {} : { category: activeCat?.slug, tag }
+    const layout: 'a' | 'c' = settings.blog_layout === 'c' ? 'c' : 'a'
     return c.html(
       <Layout nonce={c.get('nonce')} title={pageTitle} settings={settings} user={c.get('user')} active="blog" seo={{ path: seoPath, description: seoDesc }}>
         <div class="page-head">
@@ -730,11 +731,7 @@ ${items}
           <p class="empty">{tag || activeCat ? '当前筛选下暂无文章。' : '暂时没有文章。'}</p>
         ) : (
           <>
-            <div class="post-grid">
-              {posts.map((p) => (
-                <PostCard post={p} />
-              ))}
-            </div>
+            <BlogFeed posts={posts} layout={layout} />
             <Pager page={safePage} totalPages={totalPages} basePath={basePath} params={pagerParams} />
           </>
         )}
@@ -869,35 +866,50 @@ ${items}
           noindex: isPreview,
           jsonLd,
         }}
+        mainClass="article-main"
       >
-        <article class="article">
-          <a class="back" href="/blog">← 返回博客</a>
-          {isPreview ? <div class="flash err preview-banner" role="status">草稿预览模式：访客访问此链接需带预览 token，发布后才会公开。</div> : null}
-          <h1>{post.title}</h1>
-          <div class="meta">
-            {post.category_name ? <a class="tag cat-tag" href={`/blog?category=${encodeURIComponent(post.category_slug || '')}`}>{post.category_name}</a> : null}
-            <span>{fmtDate(post.published_at || post.created_at)}</span>
-            <span>· 阅读 {views}</span>
-            <span>· 约 {readMinutes(post.content || '')} 分钟</span>
-            {post.pinned ? <span class="badge ok">置顶</span> : null}
-            {post.status !== 'published' ? <span class="badge">草稿</span> : null}
-            {tags.map((t) => (
-              <a class="tag" href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
-            ))}
-          </div>
-          {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} width="1200" height="675" fetchpriority="high" decoding="async" /> : null}
+        <div class="article-layout">
+          <article class="article">
+            <a class="back" href="/blog">← 返回博客</a>
+            {isPreview ? <div class="flash err preview-banner" role="status">草稿预览模式：访客访问此链接需带预览 token，发布后才会公开。</div> : null}
+            <h1>{post.title}</h1>
+            <div class="meta">
+              {post.category_name ? <a class="tag cat-tag" href={`/blog?category=${encodeURIComponent(post.category_slug || '')}`}>{post.category_name}</a> : null}
+              <span>{fmtDate(post.published_at || post.created_at)}</span>
+              <span>· 阅读 {views}</span>
+              <span>· 约 {readMinutes(post.content || '')} 分钟</span>
+              {post.pinned ? <span class="badge ok">置顶</span> : null}
+              {post.status !== 'published' ? <span class="badge">草稿</span> : null}
+              {tags.map((t) => (
+                <a class="tag" href={`/blog?tag=${encodeURIComponent(t)}`}>#{t}</a>
+              ))}
+            </div>
+            {post.cover ? <img class="article-cover" src={post.cover} alt={post.title} width="1200" height="675" fetchpriority="high" decoding="async" /> : null}
+            {toc.length >= 3 ? (
+              <details class="toc toc-mobile">
+                <summary>本文目录 <span class="toc-count">· {toc.length} 节</span></summary>
+                <ol>
+                  {toc.map((it) => (
+                    <li class={`toc-l${it.level}`}><a href={`#${it.id}`}>{it.text}</a></li>
+                  ))}
+                </ol>
+              </details>
+            ) : null}
+            <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
+          </article>
           {toc.length >= 3 ? (
-            <nav class="toc" aria-label="文章目录">
-              <strong class="toc-title">本文目录</strong>
-              <ol>
-                {toc.map((it) => (
-                  <li class={`toc-l${it.level}`}><a href={`#${it.id}`}>{it.text}</a></li>
-                ))}
-              </ol>
-            </nav>
+            <aside class="toc-rail" aria-label="文章目录">
+              <nav class="toc-rail-in">
+                <strong class="toc-title">本文目录</strong>
+                <ol>
+                  {toc.map((it) => (
+                    <li class={`toc-l${it.level}`}><a href={`#${it.id}`}>{it.text}</a></li>
+                  ))}
+                </ol>
+              </nav>
+            </aside>
           ) : null}
-          <div class="prose" dangerouslySetInnerHTML={{ __html: html }} />
-        </article>
+        </div>
         {newerRow || olderRow ? (
           <nav class="post-nav" aria-label="上一篇与下一篇">
             {newerRow ? (
@@ -2082,11 +2094,14 @@ function plateMark(post: Post): string {
   return src.slice(0, 2).toUpperCase() || 'AI'
 }
 
-function PostCard({ post }: { post: Post }) {
+type PostCardVariant = 'card' | 'lead' | 'duo' | 'wide' | 'hero'
+
+function PostCard({ post, variant = 'card' }: { post: Post; variant?: PostCardVariant }) {
   const tags = parseTags(post.tags || '')
   const excerpt = post.excerpt || truncate(plainText(post.content || ''), 90)
+  const cls = variant === 'card' ? 'post-card' : `post-card post-${variant}`
   return (
-    <a class="post-card" href={`/blog/${encodeURIComponent(post.slug)}`}>
+    <a class={cls} href={`/blog/${encodeURIComponent(post.slug)}`}>
       <div class="card-cover">
         {post.pinned ? <span class="card-pin">置顶</span> : null}
         {post.cover ? (
@@ -2105,6 +2120,41 @@ function PostCard({ post }: { post: Post }) {
         </div>
       </div>
     </a>
+  )
+}
+
+/**
+ * 博客列表版面编排：每行都必须排满，不出现孤卡。
+ * A（对齐三列）：首篇横跨 2 列的横排主卡 + 三列等高卡片；余数用 1+2 或通栏补齐。
+ * C（头条大图）：首篇通栏头条 + 两列大卡；单数时末篇通栏补齐。
+ */
+export function planBlogFeed(count: number, layout: 'a' | 'c'): PostCardVariant[] {
+  if (count <= 0) return []
+  if (layout === 'c') {
+    if (count === 1) return ['hero']
+    const rest = count - 1
+    const out: PostCardVariant[] = ['hero']
+    if (rest % 2 === 0) return out.concat(Array<PostCardVariant>(rest).fill('card'))
+    return out.concat(Array<PostCardVariant>(rest - 1).fill('card'), ['duo'])
+  }
+  if (count === 1) return ['wide']
+  if (count === 2) return ['lead', 'card']
+  if (count === 3) return ['card', 'card', 'card']
+  const rest = count - 2
+  const out: PostCardVariant[] = ['lead', 'card']
+  if (rest % 3 === 0) return out.concat(Array<PostCardVariant>(rest).fill('card'))
+  if (rest % 3 === 2) return out.concat(Array<PostCardVariant>(rest - 2).fill('card'), ['card', 'duo'])
+  return out.concat(Array<PostCardVariant>(rest - 1).fill('card'), ['wide'])
+}
+
+function BlogFeed({ posts, layout }: { posts: Post[]; layout: 'a' | 'c' }) {
+  const plans = planBlogFeed(posts.length, layout)
+  return (
+    <div class={`blog-feed feed-${layout}`} data-blog-layout={layout}>
+      {posts.map((p, i) => (
+        <PostCard post={p} variant={plans[i] || 'card'} />
+      ))}
+    </div>
   )
 }
 

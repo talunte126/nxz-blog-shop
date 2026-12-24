@@ -315,6 +315,59 @@ async function compressImage(file) {
   update();
 })();
 
+// Article TOC scroll-spy: highlight the section currently in view on the sticky right rail.
+(function () {
+  var rail = document.querySelector('.toc-rail');
+  if (!rail) return;
+  var links = Array.prototype.slice.call(rail.querySelectorAll('a[href^="#"]'));
+  if (!links.length) return;
+  var items = [];
+  links.forEach(function (a) {
+    var id = a.getAttribute('href').slice(1);
+    var el = null;
+    try { el = document.getElementById(decodeURIComponent(id)); } catch (err) { el = document.getElementById(id); }
+    if (el) items.push({ link: a, el: el });
+  });
+  if (!items.length) return;
+  var current = null;
+  var ticking = false;
+  function update() {
+    ticking = false;
+    var offset = 120;
+    var active = null;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].el.getBoundingClientRect().top <= offset) active = items[i];
+      else break;
+    }
+    // 页面见底，或已滚到正文容器（.article-layout）末尾，最后一节都应视为当前章节
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) active = items[items.length - 1];
+    else {
+      var host = rail.parentElement;
+      if (host && window.scrollY > offset) {
+        var wrapBottom = host.getBoundingClientRect().bottom + window.scrollY;
+        if (window.innerHeight + window.scrollY >= wrapBottom - 24) active = items[items.length - 1];
+      }
+    }
+    if (!active) active = items[0];
+    if (current === active) return;
+    if (current) {
+      current.link.classList.remove('is-active');
+      current.link.removeAttribute('aria-current');
+    }
+    current = active;
+    active.link.classList.add('is-active');
+    active.link.setAttribute('aria-current', 'location');
+  }
+  function onScroll() {
+    if (ticking) return;
+    ticking = true;
+    window.requestAnimationFrame(update);
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  update();
+}());
+
 // Article image lightbox: click any prose image to zoom, Esc / backdrop / button closes.
 (function () {
   var overlay = null;

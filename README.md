@@ -18,7 +18,8 @@
 - 全站搜索 `/search`（同时搜文章标题/摘要/正文/标签/分类与商品）、RSS `/rss.xml`、Sitemap `/sitemap.xml`
 - 404 页（带站内搜索框与快捷入口）、返回顶部按钮
 - 标签云 `/tags`、标签页 `/tag/:tag`、分类页 `/category/:slug`；博客列表分页
-- 文章目录（TOC）、代码块高亮与一键复制、正文图片点击放大（Esc / 遮罩关闭）
+- 文章列表两种版面（后台「站点设置 → 主题外观 → 文章列表版面」可选，保存即生效）：`A · 对齐三列`（首篇横排主卡 + 三列等高卡片，每行排满不留孤卡）与 `C · 头条大图`（通栏头条 + 两列大卡）；分类页、标签页同样生效，≤900px 自动单列
+- 文章目录（TOC）：桌面端固定右侧跟随（随滚动高亮当前章节、可点锚点跳转），窄屏折叠为「本文目录」；代码块高亮与一键复制、正文图片点击放大（Esc / 遮罩关闭）
 - 定时发布（北京时间）、文章修订版本（保留最近 20 版，可一键恢复）、草稿预览链接（`?preview=<token>` 带 noindex）
 - 文章评论：默认待审核或自动通过（站点设置可调），蜜罐防机器人 + IP 限流 + Turnstile（可选），后台批量审核/删除
 - JSON-LD 结构化数据（Article + BreadcrumbList）、RSS、sitemap、robots.txt 由 Worker 动态输出
@@ -50,7 +51,7 @@
 - 首个注册用户自动成为管理员，或用 `SETUP_KEY` 在 `/setup` 初始化
 - 后台：概览统计、文章（含定时/修订/预览）、分类、商品、图片（alt/尺寸元数据）、卡密、兑换码、订单、用户（手动调积分/2FA 状态/生成重置链接）、评论审核、优惠券、MCP 密钥（读写 scope / 调用日志）、审计日志、站点设置、数据与运维（手动备份/维护任务/孤儿图清理/数据导出）
 - 站点设置（分组表单，保存即生效）：基础信息与 Logo 字标、首页/商城文案、顶部公告、页脚与 SEO
-- 主题外观：默认主题（浅色 / 深色 / 跟随系统）、5 套强调色、标准/宽屏布局；访客可在导航栏一键切换深浅色
+- 主题外观：默认主题（浅色 / 深色 / 跟随系统）、5 套强调色、标准/宽屏布局、文章列表版面（A 对齐三列 / C 头条大图）；访客可在导航栏一键切换深浅色
 - SEO：canonical、Open Graph / Twitter Card、description/keywords 元信息、RSS、sitemap
 - 视觉与可访问性：自托管字体（Bricolage Grotesque / JetBrains Mono，`public/fonts`，无外部字体请求）、暗色主题、响应式（手机导航横向滚动）、跳转到正文链接、`prefers-reduced-motion` 降级
 
@@ -116,7 +117,7 @@ public/                    样式、脚本、图标、自托管字体（fonts/�
 scripts/
   node-server.mjs    本地 Node 预览（模拟 D1 / R2 / Workers Assets：_headers 缓存头 + br/gzip 压缩）
   stamp-assets.mjs   给 style.css / app.js 生成带内容哈希的副本到 public/assets/ 并写入 src/lib/asset-version.ts
-  test-flow.mjs      端到端流程测试（297 项断言）
+  test-flow.mjs      端到端流程测试（306 项断言）
   publish/           本地发布工具：封面渲染自检 + WebP 压缩 + 上传 R2 + MCP 发布 + 吊销密钥 + 线上验收（见 scripts/publish/README.md）
 ```
 

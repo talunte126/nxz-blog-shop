@@ -25,6 +25,8 @@ export interface LayoutProps {
   nonce?: string
   /** 'site' = 通用页头页脚；'home' = 首页方案 A 的报头 / 页脚 */
   chrome?: 'site' | 'home'
+  /** 追加到 <main> 的类名（例如文章页 .article-main 用更宽的容器容纳右侧目录） */
+  mainClass?: string
   /** 首页报头需要的卷号与主题（可选） */
   homeMeta?: { posts: number; topics: string[] }
 }
@@ -153,7 +155,7 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
 /* Public site layout                                                  */
 /* ------------------------------------------------------------------ */
 export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
-  const { title, settings, user, active, ok, err, seo, nonce, chrome = 'site', homeMeta, children } = props
+  const { title, settings, user, active, ok, err, seo, nonce, chrome = 'site', homeMeta, mainClass, children } = props
   const siteName = settings.site_name || '逆行者AI'
   const subtitle = settings.site_subtitle || ''
   const logomark = (settings.logo_mark || '逆').slice(0, 2)
@@ -281,7 +283,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
         </div>
       ) : null}
 
-      <main id="main" class={home ? 'container main home-main' : 'container main'} tabIndex={-1}>{children}</main>
+      <main id="main" class={home ? 'container main home-main' : `container main${mainClass ? ` ${mainClass}` : ''}`} tabIndex={-1}>{children}</main>
 
       {home ? (
         <footer class="home-foot">
