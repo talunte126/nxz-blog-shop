@@ -56,7 +56,7 @@ const THEME_COLORS: Record<string, { light: string; dark: string }> = {
 // Runs before first paint: resolves light/dark/auto without a flash,
 // and keeps the browser UI (meta theme-color + color-scheme) in sync.
 const themeBoot = (light: string, dark: string) =>
-  `(function(){try{var d=document.documentElement;var m=localStorage.getItem('nxz_theme')||d.getAttribute('data-theme-mode')||'light';if(m!=='light'&&m!=='dark'&&m!=='auto')m='light';var t=m==='auto'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):m;d.setAttribute('data-theme-mode',m);d.setAttribute('data-theme',t);d.style.colorScheme=t==='dark'?'dark':'light';var mm=document.querySelector('meta[name="theme-color"]');if(mm)mm.setAttribute('content',t==='dark'?'${dark}':'${light}');}catch(e){}})();`
+  `(function(){try{var d=document.documentElement;var m=localStorage.getItem('nxz_theme')||d.getAttribute('data-theme-mode')||'light';if(m!=='light'&&m!=='dark'&&m!=='auto')m='light';var t=m==='auto'?(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):m;d.setAttribute('data-theme-mode',m);d.setAttribute('data-theme',t);var mm=document.querySelector('meta[name="theme-color"]');if(mm)mm.setAttribute('content',t==='dark'?'${dark}':'${light}');}catch(e){}})();`
 
 function navClass(active: string | undefined, key: string): string {
   return active === key ? 'active' : ''
@@ -342,6 +342,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
             <nav class="f-links" aria-label="页脚导航">
               <a href="/blog">文章</a>
               <a href="/shop">积分商城</a>
+              <a href="/pickup">订单提货</a>
               <a href="/search">搜索</a>
               <a href="/tags">标签</a>
               <a href="/archive">归档</a>
@@ -364,6 +365,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
             <nav class="footer-links" aria-label="页脚导航">
               <a href="/blog">博客</a>
               <a href="/shop">积分商城</a>
+              <a href="/pickup">订单提货</a>
               <a href="/me">个人中心</a>
               <a href="/search">搜索</a>
               <a href="/tags">标签</a>

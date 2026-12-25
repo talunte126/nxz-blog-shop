@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
+import type { D1Database } from '@cloudflare/workers-types'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import type { AppEnv, Category, Order, Post, Product, User } from '../lib/core'
 import {
@@ -42,9 +43,9 @@ import {
   clearAttempts,
   mailConfig,
   notifyCommentPublished,
-  orderMailText,
+  deliverOrderMail,
+  orderMailLabel,
   sendEmailCodeMail,
-  sendMail,
   sendMailNow,
   verifyEmailCode,
   verifyTurnstile,
@@ -688,6 +689,7 @@ ${items}
       url(`${origin}/archive`),
       url(`${origin}/about`),
       url(`${origin}/shipping`),
+      url(`${origin}/pickup`),
       url(`${origin}/privacy`),
       url(`${origin}/terms`),
       ...(posts ?? []).map((p) => url(`${origin}/blog/${encodeURIComponent(p.slug)}`, p.published_at || p.updated_at)),
@@ -1428,7 +1430,9 @@ ${items}
       <Layout nonce={c.get('nonce')} title={cat ? `${cat} · 积分商城` : '积分商城'} settings={settings} user={user} active="shop" seo={{ path: seoPath, description: settings.shop_intro }}>
         <div class="page-head">
           <h1>积分商城</h1>
-          <p class="muted">{settings.shop_intro}</p>
+          <p class="muted">
+            {settings.shop_intro} 已兑换过？<a href="/pickup">凭订单号自助提货 →</a>
+          </p>
         </div>
         {settings.shop_enabled !== '1' ? <p class="notice err">商城已暂停营业，当前仅管理员可见。</p> : null}
         {cats.length > 0 ? (
@@ -1815,18 +1819,24 @@ ${items}
     await audit(db, user, 'shop_buy', result.orderNo, detail, ip)
     const ctx = waitCtx(c)
     await notifyAdmin(c.env, `[新订单] ${product.title}`, `用户 ${user.email} 兑换了「${product.title}」，订单号 ${result.orderNo}，${detail}。`, ctx)
-    // 给买家发一份订单确认邮件（含订单号与交付内容；发信失败不影响下单）
+    // 按订单号自动发货：把交付内容邮件发到买家邮箱，并记录发送状态（失败可由定时任务/后台/买家自助重发）
+    let mailNote = ''
     try {
-      const cfg = await mailConfig(c.env)
-      if (cfg.ready && user.email) {
-        const orderRow = await db.prepare('SELECT * FROM orders WHERE order_no = ?').bind(result.orderNo).first<Order>()
-        if (orderRow) {
-          const mail = orderMailText(orderRow, settings.site_name || '逆行者AI', new URL(c.req.url).origin)
-          void sendMail(c.env, user.email, mail.subject, mail.text, ctx, cfg)
+      const orderRow = await db.prepare('SELECT * FROM orders WHERE order_no = ?').bind(result.orderNo).first<Order>()
+      if (orderRow) {
+        const cfg = await mailConfig(c.env)
+        const origin = settings.site_url || new URL(c.req.url).origin
+        const mailTask = deliverOrderMail(c.env, orderRow, user.email || '', settings, { origin, cfg })
+        if (cfg.ready && user.email) {
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(mailTask)
+          else await mailTask
+          mailNote = `，交付内容已自动发送到 ${maskEmail(user.email)}`
+        } else {
+          await mailTask
         }
       }
     } catch {
-      // ignore
+      // 发信失败不影响下单
     }
     try {
       const freshProduct = await db.prepare('SELECT stock FROM products WHERE id = ?').bind(product.id).first<{ stock: number }>()
@@ -1838,7 +1848,177 @@ ${items}
     } catch {
       // ignore
     }
-    return c.redirect(withMsg('/me', 'ok', `兑换成功！订单号 ${result.orderNo}，卡密/内容已放到「我的订单」`))
+    return c.redirect(withMsg('/me', 'ok', `兑换成功！订单号 ${result.orderNo}${mailNote}；卡密/内容已放到「我的订单」，也可凭订单号到「订单提货」页提取`))
+  })
+
+  // ---------- 订单提货（按订单号免登录提取交付内容） ----------
+  const PICKUP_NO_RE = /^NX\d{8}[0-9A-Z]{8}$/
+  const normalizeOrderNo = (raw: unknown) => str(raw).trim().toUpperCase().replace(/[\s-]+/g, '').slice(0, 32)
+  const pickupUrl = (orderNo: string, key?: 'ok' | 'err', msg?: string) => {
+    const sp = new URLSearchParams()
+    if (orderNo) sp.set('order', orderNo)
+    if (key && msg) sp.set(key, msg)
+    const qs = sp.toString()
+    return `/pickup${qs ? `?${qs}` : ''}`
+  }
+  type PickupOrder = Order & { buyer_email: string | null }
+  const findPickupOrder = (db: D1Database, orderNo: string) =>
+    db
+      .prepare('SELECT o.*, u.email AS buyer_email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.order_no = ?')
+      .bind(orderNo)
+      .first<PickupOrder>()
+  const pickupHint = (orderNo: string) => pickupUrl(orderNo) + '#pickup-ticket'
+
+  app.get('/pickup', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const orderNo = normalizeOrderNo(c.req.query('order'))
+    let order: PickupOrder | null = null
+    let notice = err
+    if (orderNo && !notice) {
+      if (!PICKUP_NO_RE.test(orderNo)) notice = '订单号格式不正确：应为 NX 开头 + 8 位日期 + 8 位字符，例如 NX20261225ABCDEFGH。'
+      else order = await findPickupOrder(db, orderNo)
+      if (!order && !notice) notice = '没有找到这个订单号，请核对邮件或「我的订单」里的订单号是否输入正确。'
+    }
+    const buyerEmail = order?.buyer_email && !order.buyer_email.endsWith('@deleted.invalid') ? order.buyer_email : ''
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="订单提货" settings={settings} user={c.get('user')} active="pickup" seo={{ path: '/pickup', description: '凭订单号免登录提取数字商品交付内容，或重新发送到下单邮箱。' }}>
+        <div class="pickup-wrap" id="pickup-ticket">
+          <div class="page-head pickup-head">
+            <span class="pickup-kicker">DIGITAL PICKUP · 按订单号发货</span>
+            <h1>订单提货</h1>
+            <p class="muted">输入下单后收到的订单号，即可提取数字商品的交付内容。无需登录，订单号就是你的提货凭证。</p>
+          </div>
+          <section class="section card pickup-card">
+            <form method="post" action="/pickup" class="pickup-form">
+              <label for="pickup-no">订单号</label>
+              <div class="pickup-row">
+                <input id="pickup-no" type="text" name="order_no" value={orderNo} required maxlength={40} placeholder="NX20261225ABCDEFGH" autocomplete="off" autocapitalize="characters" spellcheck={false} aria-invalid={notice ? 'true' : undefined} aria-describedby={notice ? 'pickup-error' : 'pickup-tip'} />
+                <button class="btn" type="submit">提货</button>
+              </div>
+              <p class="muted small" id="pickup-tip">订单号形如 NX + 8 位日期 + 8 位字母数字，可在订单邮件或「我的订单」里找到。</p>
+            </form>
+            {ok ? <p class="notice ok small" role="status">{ok}</p> : null}
+            {notice ? <p class="notice err small" id="pickup-error" role="alert" tabIndex={-1}>{notice}</p> : null}
+          </section>
+          {order ? (
+            order.status === 'refunded' ? (
+              <section class="pickup-ticket refunded" aria-label="订单状态">
+                <div class="pickup-ticket-head">
+                  <div>
+                    <span class="pickup-kicker">ORDER · {order.order_no}</span>
+                    <h2>{order.product_title}</h2>
+                  </div>
+                  <span class="pickup-seal bad">已退款</span>
+                </div>
+                <p class="notice err small">该订单已退款，交付内容已作废，无法提货{order.refund_note ? `（${order.refund_note}）` : ''}。</p>
+                <dl class="order-dl">
+                  <dt>下单时间</dt>
+                  <dd>{fmtDateTime(order.created_at)}</dd>
+                  <dt>退款时间</dt>
+                  <dd>{fmtDateTime(order.refunded_at || order.updated_at || '')}</dd>
+                </dl>
+              </section>
+            ) : (
+              <section class="pickup-ticket" aria-label="交付凭证">
+                <div class="pickup-ticket-head">
+                  <div>
+                    <span class="pickup-kicker">ORDER · {order.order_no}</span>
+                    <h2>{order.product_title}</h2>
+                  </div>
+                  <span class="pickup-seal">已发货</span>
+                </div>
+                <dl class="order-dl">
+                  <dt>下单时间</dt>
+                  <dd>{fmtDateTime(order.created_at)}</dd>
+                  <dt>实付积分</dt>
+                  <dd>
+                    {order.points_cost} 积分{order.discount_points && order.discount_points > 0 ? `（优惠券 ${order.coupon_code || ''} 抵扣 ${order.discount_points}）` : ''}
+                  </dd>
+                  <dt>交付方式</dt>
+                  <dd>{order.delivery_type === 'card' ? '卡密 / 账号内容' : '固定内容'}</dd>
+                  <dt>下单邮箱</dt>
+                  <dd>{buyerEmail ? maskEmail(buyerEmail) : '—'}</dd>
+                  <dt>邮件发货</dt>
+                  <dd>{orderMailLabel(order)}{order.mail_status === 'sent' && order.mail_sent_at ? `（${fmtDateTime(order.mail_sent_at)}）` : ''}</dd>
+                </dl>
+                <div class="pickup-content">
+                  <span class="muted small">{order.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：'}</span>
+                  <pre class="code-box">{order.delivery_content}</pre>
+                  <div class="pickup-actions">
+                    <button type="button" class="btn btn-sm ghost copy-btn" data-copy={order.delivery_content}>
+                      复制内容
+                    </button>
+                    {buyerEmail ? (
+                      <form method="post" action="/pickup/mail" class="inline-form">
+                        <input type="hidden" name="order_no" value={order.order_no} />
+                        <button class="btn btn-sm ghost" type="submit">重新发送到邮箱（{maskEmail(buyerEmail)}）</button>
+                      </form>
+                    ) : null}
+                  </div>
+                </div>
+                <p class="muted small pickup-foot-note">请妥善保管订单号：凭订单号即可再次提货，也可以把这个页面地址收藏起来（{pickupUrl(order.order_no)}）。</p>
+              </section>
+            )
+          ) : null}
+          <details class="pickup-help">
+            <summary>订单号在哪里找？</summary>
+            <ul class="muted small">
+              <li>兑换成功后，订单邮件标题里就有订单号（形如 <code>NX20261225ABCDEFGH</code>）；</li>
+              <li>登录后到「个人中心 → 我的订单」，每笔订单都显示订单号与提货入口；</li>
+              <li>兑换成功的提示条里也会直接给出订单号。</li>
+            </ul>
+          </details>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/pickup', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const ip = clientIp(c)
+    const form = await c.req.parseBody()
+    const orderNo = normalizeOrderNo(form.order_no)
+    if (!orderNo) return c.redirect(pickupUrl('', 'err', '请输入订单号'))
+    if (!PICKUP_NO_RE.test(orderNo)) return c.redirect(pickupUrl(orderNo, 'err', '订单号格式不正确：应为 NX 开头 + 8 位日期 + 8 位字符，例如 NX20261225ABCDEFGH。'))
+    if (await overLimit(db, `pickupfail:${ip}`, 10, 10 * 60 * 1000)) {
+      return c.redirect(pickupUrl(orderNo, 'err', '订单号输错次数过多，请 10 分钟后再试。'))
+    }
+    const order = await findPickupOrder(db, orderNo)
+    if (!order) {
+      await recordAttempt(db, `pickupfail:${ip}`)
+      return c.redirect(pickupUrl(orderNo, 'err', '没有找到这个订单号，请核对邮件或「我的订单」里的订单号是否输入正确。'))
+    }
+    await audit(db, null, 'order_pickup', order.order_no, order.status === 'refunded' ? 'refunded' : 'ok', ip)
+    return c.redirect(pickupHint(order.order_no))
+  })
+
+  app.post('/pickup/mail', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const ip = clientIp(c)
+    const form = await c.req.parseBody()
+    const orderNo = normalizeOrderNo(form.order_no)
+    const order = orderNo && PICKUP_NO_RE.test(orderNo) ? await findPickupOrder(db, orderNo) : null
+    if (!order) return c.redirect(pickupUrl(orderNo, 'err', '没有找到这个订单号。'))
+    if (order.status === 'refunded') return c.redirect(pickupUrl(order.order_no, 'err', '该订单已退款，交付内容已作废，无法重发邮件。'))
+    const email = (order.buyer_email || '').trim()
+    if (!email || email.endsWith('@deleted.invalid')) {
+      return c.redirect(pickupUrl(order.order_no, 'err', '该订单的下单账号已注销或没有邮箱，无法发送邮件，请直接复制交付内容。'))
+    }
+    if (await overLimit(db, `pickupmail:${order.order_no}`, 3, 10 * 60 * 1000)) {
+      return c.redirect(pickupUrl(order.order_no, 'err', '该订单的邮件发送过于频繁，请 10 分钟后再试（也可以直接复制交付内容）。'))
+    }
+    await recordAttempt(db, `pickupmail:${order.order_no}`)
+    const cfg = await mailConfig(c.env)
+    if (!cfg.ready) return c.redirect(pickupUrl(order.order_no, 'err', '站点暂未配置邮件服务，无法重发邮件，请直接复制交付内容。'))
+    const settings = await getSettings(db)
+    const res = await deliverOrderMail(c.env, order, email, settings, { origin: settings.site_url || new URL(c.req.url).origin, cfg })
+    await audit(db, null, 'order_pickup_mail', order.order_no, maskEmail(email), ip)
+    if (!res.ok) return c.redirect(pickupUrl(order.order_no, 'err', `邮件发送失败：${res.error}；请直接复制交付内容。`))
+    return c.redirect(pickupUrl(order.order_no, 'ok', `已发送到 ${maskEmail(email)}，请查收（没收到可以看看垃圾箱）。`))
   })
 
   // ---------- Auth ----------
@@ -2766,7 +2946,9 @@ ${items}
         <section class="section">
           <div class="section-head">
             <h2>我的订单</h2>
-            <span class="muted small">共 {totalOrders} 单</span>
+            <span class="muted small">
+              共 {totalOrders} 单 · <a href="/pickup">凭订单号提货</a>
+            </span>
           </div>
           {orders.length === 0 ? (
             <p class="empty">
@@ -3159,6 +3341,11 @@ ${items}
             </dd>
             <dt>交付方式</dt>
             <dd>{order.delivery_type === 'card' ? '卡密 / 账号内容' : '固定内容'}</dd>
+            <dt>邮件发货</dt>
+            <dd>
+              {orderMailLabel(order)}
+              {order.mail_status === 'sent' && order.mail_sent_at ? `（${fmtDateTime(order.mail_sent_at)}）` : ''}
+            </dd>
             {order.status === 'refunded' ? (
               <>
                 <dt>退款时间</dt>
@@ -3174,9 +3361,20 @@ ${items}
           ) : (
             <>
               <pre class="code-box">{order.delivery_content}</pre>
-              <button type="button" class="btn btn-sm ghost copy-btn" data-copy={order.delivery_content}>
-                复制内容
-              </button>
+              <div class="order-detail-actions">
+                <button type="button" class="btn btn-sm ghost copy-btn" data-copy={order.delivery_content}>
+                  复制内容
+                </button>
+                <form method="post" action={`/me/orders/${order.id}/mail`} class="inline-form">
+                  <button class="btn btn-sm ghost" type="submit">
+                    重新发送到邮箱
+                  </button>
+                </form>
+                <a class="btn btn-sm ghost" href={pickupUrl(order.order_no)}>
+                  打开提货页（免登录）
+                </a>
+              </div>
+              <p class="muted small">提货链接：<code>{pickupUrl(order.order_no)}</code> —— 凭订单号即可提取，无需登录，请妥善保管。</p>
             </>
           )}
           {product ? (
@@ -3187,6 +3385,31 @@ ${items}
         </section>
       </Layout>,
     )
+  })
+
+  // 买家自助重发订单交付邮件（限本人订单；已退款不重发；频率限制）
+  app.post('/me/orders/:id/mail', async (c) => {
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'), 0)
+    const back = `/me/orders/${id}`
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').bind(id, user.id).first<Order>()
+    if (!order) return c.notFound()
+    if (order.status === 'refunded') return c.redirect(withMsg(back, 'err', '该订单已退款，交付内容已作废，不再发送邮件。'))
+    const email = (user.email || '').trim()
+    if (!email) return c.redirect(withMsg(back, 'err', '账号没有可用邮箱，无法发送。'))
+    const ip = clientIp(c)
+    if (await overLimit(db, `ordermail:${user.id}`, 5, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '发送过于频繁，请 10 分钟后再试。'))
+    await recordAttempt(db, `ordermail:${user.id}`)
+    const cfg = await mailConfig(c.env)
+    if (!cfg.ready) return c.redirect(withMsg(back, 'err', '站点暂未配置邮件服务，无法发送邮件。'))
+    const settings = await getSettings(db)
+    const res = await deliverOrderMail(c.env, order, email, settings, { origin: settings.site_url || new URL(c.req.url).origin, cfg })
+    await audit(db, user, 'order_mail_self', order.order_no, maskEmail(email), ip)
+    if (!res.ok) return c.redirect(withMsg(back, 'err', `发送失败：${res.error}`))
+    return c.redirect(withMsg(back, 'ok', `已发送到 ${maskEmail(email)}，请查收（没收到可以看看垃圾箱）。`))
   })
 
   // ---------- 2FA management ----------

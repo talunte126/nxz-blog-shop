@@ -38,7 +38,8 @@ import {
   notifyAdmin,
   notifyCommentPublished,
   notifyStockAlerts,
-  orderMailText,
+  deliverOrderMail,
+  orderMailLabel,
   parseDatetimeLocal,
   refundMailText,
   restoreContent,
@@ -1375,6 +1376,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
   const buildOrderQuery = (c: any) => {
     const q = str(c.req.query('q')).trim()
     const status = str(c.req.query('status')).trim()
+    const mail = str(c.req.query('mail')).trim()
     const from = str(c.req.query('from')).trim()
     const to = str(c.req.query('to')).trim()
     const where: string[] = ['1 = 1']
@@ -1384,6 +1386,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       where.push('o.status = ?')
       binds.push(status)
     }
+    if (mail === 'sent') where.push("o.mail_status = 'sent'")
+    else if (mail === 'failed') where.push("o.mail_status = 'failed'")
+    else if (mail === 'unsent') where.push("COALESCE(o.mail_status, '') IN ('', 'skipped')")
     if (q) {
       where.push('(o.order_no LIKE ? OR o.product_title LIKE ? OR u.email LIKE ? OR o.coupon_code LIKE ?)')
       binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`)
@@ -1402,7 +1407,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         binds.push(e)
       }
     }
-    return { q, status, from, to, whereSql: where.join(' AND '), binds }
+    return { q, status, mail, from, to, whereSql: where.join(' AND '), binds }
   }
 
   app.get('/admin/orders', async (c) => {
@@ -1433,6 +1438,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       const sp = new URLSearchParams()
       if (f.q) sp.set('q', f.q)
       if (f.status) sp.set('status', f.status)
+      if (f.mail) sp.set('mail', f.mail)
       if (f.from) sp.set('from', f.from)
       if (f.to) sp.set('to', f.to)
       if (pageNum > 1) sp.set('page', String(pageNum))
@@ -1443,6 +1449,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const exportSp = new URLSearchParams()
     if (f.q) exportSp.set('q', f.q)
     if (f.status) exportSp.set('status', f.status)
+    if (f.mail) exportSp.set('mail', f.mail)
     if (f.from) exportSp.set('from', f.from)
     if (f.to) exportSp.set('to', f.to)
     return c.html(
@@ -1450,7 +1457,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         <div class="page-head row-between">
           <div>
             <h1>订单管理</h1>
-            <p>共 {total} 笔订单 · 实收积分 {Number(sumRow?.points || 0)} · 已退款 {Number(sumRow?.refunded || 0)} 笔。可补发交付邮件，或退积分（订单标记为已退款）。</p>
+            <p>共 {total} 笔订单 · 实收积分 {Number(sumRow?.points || 0)} · 已退款 {Number(sumRow?.refunded || 0)} 笔。下单后交付内容会自动发送到买家邮箱，可按订单号在提货页自助提取；发送失败的邮件定时任务会自动重试，也可点「补发邮件」。</p>
           </div>
           <a class="btn ghost" href={`/admin/orders/export.csv${exportSp.toString() ? `?${exportSp.toString()}` : ''}`}>导出 CSV</a>
         </div>
@@ -1461,12 +1468,18 @@ export function registerAdmin(app: Hono<AppEnv>): void {
             <option value="refunded" selected={f.status === 'refunded'}>已退款</option>
             <option value="pending" selected={f.status === 'pending'}>待处理</option>
           </select>
+          <select name="mail" aria-label="按邮件发货状态筛选">
+            <option value="" selected={!f.mail}>全部邮件状态</option>
+            <option value="sent" selected={f.mail === 'sent'}>邮件已发送</option>
+            <option value="failed" selected={f.mail === 'failed'}>邮件发送失败</option>
+            <option value="unsent" selected={f.mail === 'unsent'}>未发送（未配服务/无邮箱）</option>
+          </select>
           <input type="date" name="from" value={f.from} aria-label="开始日期" autocomplete="off" />
           <input type="date" name="to" value={f.to} aria-label="结束日期" autocomplete="off" />
           <input type="search" name="q" value={f.q} placeholder="订单号 / 商品 / 用户邮箱 / 优惠券…" aria-label="搜索订单" autocomplete="off" enterkeyhint="search" />
           <button class="btn btn-sm ghost" type="submit">筛选</button>
         </form>
-        {orders.length === 0 ? <p class="empty">{f.q || f.status || f.from || f.to ? '没有符合条件的订单。' : '还没有订单。'}</p> : (
+        {orders.length === 0 ? <p class="empty">{f.q || f.status || f.mail || f.from || f.to ? '没有符合条件的订单。' : '还没有订单。'}</p> : (
           <div class="table-wrap">
             <table class="table">
               <thead><tr><th>时间</th><th>订单号</th><th>用户</th><th>商品</th><th>积分</th><th>状态</th><th>交付内容</th><th>操作</th></tr></thead>
@@ -1484,6 +1497,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                     <td>
                       <span class={`badge ${o.status === 'delivered' ? 'ok' : o.status === 'refunded' ? 'bad' : ''}`}>{o.status === 'delivered' ? '已发货' : o.status === 'refunded' ? '已退款' : '处理中'}</span>
                       {o.refunded_at ? <div class="muted small">{fmtDateTime(o.refunded_at)}{o.refund_note ? ` · ${o.refund_note}` : ''}</div> : null}
+                      <div class="muted small">邮件：{orderMailLabel(o)}{o.mail_status === 'sent' && o.mail_sent_at ? `（${fmtDateTime(o.mail_sent_at)}）` : ''}</div>
                     </td>
                     <td>
                       <details class="order-delivery">
@@ -1496,10 +1510,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                         <input type="hidden" name="back" value={here} />
                         <button class="btn btn-sm ghost" type="submit">补发邮件</button>
                       </form>
+                      <a class="btn btn-sm ghost" href={`/pickup?order=${o.order_no}`} target="_blank" rel="noopener">
+                        提货页
+                      </a>
                       {o.status !== 'refunded' ? (
                         <form method="post" action={`/admin/orders/${o.id}/refund`} class="inline-form" data-confirm="确定为该订单退积分？积分退回用户账户，订单标记为已退款，已发出的卡密会作废、文本商品恢复库存，并邮件通知买家。此操作不可撤销。">
                           <input type="hidden" name="back" value={here} />
-                          <input type="number" name="refund_points" min="0" placeholder="部分退分（留空全退）" aria-label="退款积分数（留空全额退款）" inputmode="numeric" autocomplete="off" style="width: 9em" />
+                          <input class="refund-points-input" type="number" name="refund_points" min="0" placeholder="部分退分（留空全退）" aria-label="退款积分数（留空全额退款）" inputmode="numeric" autocomplete="off" />
                           <input type="text" name="note" placeholder="退款原因（可选）" maxlength={60} aria-label="退款原因" autocomplete="off" />
                           <button class="btn btn-sm danger" type="submit">退积分</button>
                         </form>
@@ -1529,10 +1546,10 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .prepare(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE ${f.whereSql} ORDER BY o.id DESC LIMIT 5000`)
       .bind(...f.binds)
       .all<any>()
-    const rows = ['订单号,下单时间,用户邮箱,商品,实付积分,优惠券,券抵扣,状态,交付内容,退款时间,退款备注']
+    const rows = ['订单号,下单时间,用户邮箱,商品,实付积分,优惠券,券抵扣,状态,交付内容,退款时间,退款备注,邮件状态,邮件发送时间,邮件错误']
     for (const o of orders ?? []) {
       rows.push(
-        [o.order_no, o.created_at, o.email || '', o.product_title, o.points_cost, o.coupon_code || '', o.discount_points || 0, o.status, o.delivery_content, o.refunded_at || '', o.refund_note || '']
+        [o.order_no, o.created_at, o.email || '', o.product_title, o.points_cost, o.coupon_code || '', o.discount_points || 0, o.status, o.delivery_content, o.refunded_at || '', o.refund_note || '', o.mail_status || '', o.mail_sent_at || '', o.mail_error || '']
           .map(csvCell)
           .join(','),
       )
@@ -1557,14 +1574,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       .bind(id)
       .first<Order & { email: string | null }>()
     if (!order) return c.notFound()
+    if (order.status === 'refunded') return c.redirect(withMsg(back, 'err', '该订单已退款，交付内容已作废，不能再补发邮件'))
     if (!order.email) return c.redirect(withMsg(back, 'err', '订单用户没有邮箱，无法补发'))
     const cfg = await mailConfig(c.env)
     if (!cfg.ready) return c.redirect(withMsg(back, 'err', '未配置邮件服务，无法补发；请先到「站点设置 → 邮件服务」配置发信方式（Resend 或 SMTP），或直接展开交付内容复制给用户'))
     const settings = await getSettings(db)
-    const site = settings.site_name || '逆行者AI'
     const siteUrl = settings.site_url || new URL(c.req.url).origin
-    const mailBody = orderMailText(order, site, siteUrl)
-    const mail = await sendMailNow(c.env, order.email, mailBody.subject, mailBody.text, cfg)
+    const mail = await deliverOrderMail(c.env, order, order.email, settings, { origin: siteUrl, cfg })
     await audit(db, c.get('user') as User, 'order_resend', order.order_no, order.email, ipOf(c))
     if (!mail.ok) return c.redirect(withMsg(back, 'err', `补发失败：${mail.error}；可直接展开交付内容复制给用户`))
     return c.redirect(withMsg(back, 'ok', `已向 ${order.email} 补发订单 ${order.order_no} 的交付内容`))
@@ -2572,7 +2588,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
       <AdminLayout nonce={c.get('nonce')} title="数据与运维" settings={settings} user={c.get('user')} tab="system" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head">
           <h1>数据与运维</h1>
-          <p>每日备份、定时维护、孤儿图片清理与数据导出。定时任务（Cron：每小时）会自动处理定时发布、过期清理、每日 03:00 备份与临期兑换码提醒。</p>
+          <p>每日备份、定时维护、孤儿图片清理与数据导出。定时任务（Cron：每小时）会自动处理定时发布、过期清理、每日 03:00 备份、临期兑换码提醒，以及重试最近 3 天内发送失败 / 未发送的订单交付邮件（每单最多 3 次）。</p>
         </div>
         <section class="adm-stats" aria-label="数据概况">
           <div class="adm-stat"><div class="s-top">文章 / 版本</div><b>{Number(info?.posts || 0)}</b><small>历史版本 {Number(info?.revisions || 0)} 个</small></div>
@@ -2705,7 +2721,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         withMsg(
           '/admin/system',
           'ok',
-          `维护完成：定时发布 ${r.promoted} 篇，清理会话 ${r.sessions}、令牌 ${r.tokens}、旧访问记录 ${r.views}、限速记录 ${r.attempts}${r.orphans ? `、孤儿图 ${r.orphans}` : ''}${r.backup ? `；已备份 ${r.backup}` : ''}`,
+          `维护完成：定时发布 ${r.promoted} 篇，清理会话 ${r.sessions}、令牌 ${r.tokens}、旧访问记录 ${r.views}、限速记录 ${r.attempts}${r.orphans ? `、孤儿图 ${r.orphans}` : ''}${r.backup ? `；已备份 ${r.backup}` : ''}${r.mailsRetried ? `；重发交付邮件 ${r.mailsRetried} 封` : ''}`,
         ),
       )
     } catch (e) {

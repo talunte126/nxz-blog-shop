@@ -1295,6 +1295,146 @@ try {
   r = await admin.req('/admin/users?status=deleted')
   check(r.status === 200 && r.text.includes('deleted-'), '后台用户列表支持按状态筛选已注销用户')
 
+  // ===== 12p. 按订单号自动发货：邮箱自动发货 / 订单号提货 / 重发 / 退款作废 =====
+  const autoSmtp = await startFakeSmtp()
+  r = await admin.req('/admin/settings', {
+    method: 'POST',
+    form: { mail_provider: 'smtp', smtp_host: '127.0.0.1', smtp_port: String(autoSmtp.port), smtp_secure: 'plain', smtp_user: 'bot@test.com', smtp_pass: 'auth-code-123', mail_from: '逆行者AI <bot@test.com>' },
+  })
+  check(r.status === 302 && r.location.startsWith('/admin/settings?ok='), '为自动发货断言配置假 SMTP')
+  const waitFor = async (fn, ms = 4000) => {
+    const t0 = Date.now()
+    while (Date.now() - t0 < ms) {
+      if (fn()) return true
+      await new Promise((res) => setTimeout(res, 40))
+    }
+    return false
+  }
+  const pickUser = client(base)
+  const pickAnon = client(base)
+  r = await pickUser.req('/register', { method: 'POST', form: { email: 'pickup@test.com', password: 'password123', nickname: '提货测试' } })
+  const pickUserId = db.prepare("SELECT id FROM users WHERE email='pickup@test.com'").get()?.id
+  check(r.status === 302 && !!pickUserId && pickUser.cookie.startsWith('nxz_sid='), '注册提货测试账号')
+  r = await admin.req(`/admin/users/${pickUserId}/points`, { method: 'POST', form: { delta: '100', note: '提货测试积分' } })
+  check(db.prepare('SELECT points FROM users WHERE id=?').get(pickUserId).points === 100, '给提货测试账号加积分')
+  r = await admin.req('/admin/products/save', {
+    method: 'POST',
+    form: { title: '自动发货测试商品', summary: '按订单号自动发货测试', description: '测试用商品', price_points: '50', delivery_type: 'text', delivery_text: 'AUTO-DELIVER-KEY-778899', stock: '5', status: 'active' },
+  })
+  const pickProd = db.prepare("SELECT * FROM products WHERE title='自动发货测试商品'").get()
+  check(r.status === 302 && !!pickProd && pickProd.status === 'active' && pickProd.stock === 5, '创建自动发货测试商品')
+  const pickMsgBefore = autoSmtp.state.messages.length
+  r = await pickUser.req(`/shop/${pickProd.slug}/buy`, { method: 'POST' })
+  const pickLoc = decodeURIComponent(r.location)
+  const pickOrder = db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC').get(pickUserId)
+  check(r.status === 302 && r.location.startsWith('/me?ok=') && pickLoc.includes('已自动发送到 p***@test.com') && pickLoc.includes('订单提货'), '下单成功提示写明已自动发送到邮箱并提示订单号提货')
+  const autoSent = await waitFor(() => db.prepare('SELECT mail_status FROM orders WHERE id=?').get(pickOrder.id)?.mail_status === 'sent')
+  const pickOrderSent = db.prepare('SELECT * FROM orders WHERE id=?').get(pickOrder.id)
+  const pickMail = autoSmtp.state.messages.slice(pickMsgBefore).find((m) => recipientOf(m) === 'pickup@test.com')
+  const pickMailText = decodeMail(pickMail).text
+  check(autoSent && pickOrderSent.mail_status === 'sent' && !!pickOrderSent.mail_sent_at && pickOrderSent.mail_attempts === 1, '邮箱自动发货：订单交付邮件自动发出并记录发送状态')
+  check(
+    !!pickMail && pickMailText.includes(`订单号：${pickOrder.order_no}`) && pickMailText.includes('AUTO-DELIVER-KEY-778899') && pickMailText.includes(`/pickup?order=${pickOrder.order_no}`),
+    '自动发货邮件按订单号包含交付内容与免登录提货链接',
+  )
+
+  // 公开提货页（无需登录，凭订单号）
+  r = await pickAnon.req('/pickup')
+  check(r.status === 200 && r.text.includes('pickup-wrap') && r.text.includes('name="order_no"') && r.text.includes('action="/pickup"'), '提货页可直接打开并带订单号表单')
+  r = await pickAnon.req('/pickup', { method: 'POST', form: { order_no: ` ${pickOrder.order_no.toLowerCase()} ` } })
+  check(r.status === 302 && decodeURIComponent(r.location).startsWith(`/pickup?order=${pickOrder.order_no}`), '提货支持小写/空格订单号并跳转到提货结果')
+  r = await pickAnon.req(`/pickup?order=${pickOrder.order_no}`)
+  check(
+    r.status === 200 && r.text.includes('AUTO-DELIVER-KEY-778899') && r.text.includes(pickOrder.order_no) && r.text.includes('p***@test.com') && r.text.includes('pickup-seal') && r.text.includes('已自动发送'),
+    '凭订单号免登录提取交付内容并展示脱敏邮箱与邮件状态',
+  )
+  check(!r.text.includes('pickup@test.com') && r.text.includes(`/pickup/mail`) && r.text.includes(`/pickup?order=${pickOrder.order_no}`), '提货页不泄露完整邮箱并提供重发入口')
+  r = await pickAnon.req('/pickup', { method: 'POST', form: { order_no: 'abc' } })
+  check(r.status === 302 && new URL('http://x' + r.location).searchParams.get('err')?.includes('格式不正确'), '订单号格式不正确时拒绝并提示')
+  const pickFailBefore = db.prepare("SELECT COUNT(*) n FROM login_attempts WHERE key LIKE 'pickupfail:%'").get().n
+  r = await pickAnon.req('/pickup', { method: 'POST', form: { order_no: 'NX20260101ZZZZZZZZ' } })
+  check(
+    r.status === 302 && new URL('http://x' + r.location).searchParams.get('err')?.includes('没有找到这个订单号') && db.prepare("SELECT COUNT(*) n FROM login_attempts WHERE key LIKE 'pickupfail:%'").get().n === pickFailBefore + 1,
+    '不存在的订单号给出统一提示并计入失败限流',
+  )
+  r = await pickAnon.req('/pickup?order=NX20260101ZZZZZZZZ')
+  check(r.status === 200 && r.text.includes('没有找到这个订单号'), '直接访问带不存在订单号的提货链接时提示未找到')
+
+  // 提货页重发到邮箱（限流 3 次 / 10 分钟）
+  const msgBeforePickupMail = autoSmtp.state.messages.length
+  r = await pickAnon.req('/pickup/mail', { method: 'POST', form: { order_no: pickOrder.order_no } })
+  const pm1 = new URL('http://x' + r.location).searchParams.get('ok') || ''
+  check(r.status === 302 && pm1.includes('已发送到 p***@test.com') && autoSmtp.state.messages.length === msgBeforePickupMail + 1, '提货页可把交付内容重发到下单邮箱')
+  check(!!db.prepare("SELECT id FROM audit_logs WHERE action='order_pickup_mail' AND target=?").get(pickOrder.order_no), '提货页重发写入审计日志 order_pickup_mail')
+  await pickAnon.req('/pickup/mail', { method: 'POST', form: { order_no: pickOrder.order_no } })
+  await pickAnon.req('/pickup/mail', { method: 'POST', form: { order_no: pickOrder.order_no } })
+  r = await pickAnon.req('/pickup/mail', { method: 'POST', form: { order_no: pickOrder.order_no } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('过于频繁'), '同一订单邮件重发 10 分钟内最多 3 次')
+
+  // 个人中心订单详情：邮件状态 / 自助重发 / 提货链接
+  r = await pickUser.req(`/me/orders/${pickOrder.id}`)
+  check(
+    r.status === 200 && r.text.includes('邮件发货') && r.text.includes('已自动发送') && r.text.includes('重新发送到邮箱') && r.text.includes('打开提货页') && r.text.includes(`/pickup?order=${pickOrder.order_no}`),
+    '订单详情展示邮件发货状态、重新发送按钮与免登录提货链接',
+  )
+  const msgBeforeSelf = autoSmtp.state.messages.length
+  r = await pickUser.req(`/me/orders/${pickOrder.id}/mail`, { method: 'POST' })
+  check(r.status === 302 && decodeURIComponent(r.location).includes(`/me/orders/${pickOrder.id}?ok=`) && autoSmtp.state.messages.length === msgBeforeSelf + 1, '买家可在订单详情自助重发交付邮件')
+  check(!!db.prepare("SELECT id FROM audit_logs WHERE action='order_mail_self' AND target=?").get(pickOrder.order_no), '买家自助重发写入审计日志 order_mail_self')
+  r = await user.req(`/me/orders/${pickOrder.id}/mail`, { method: 'POST' })
+  check(r.status === 404, '不能重发他人订单的交付邮件')
+  r = await pickAnon.req(`/me/orders/${pickOrder.id}/mail`, { method: 'POST' })
+  check(r.status === 302 && r.location.startsWith('/login'), '未登录不能调用订单重发接口')
+
+  // 后台订单页：邮件状态筛选 / 提货入口 / 补发
+  r = await admin.req('/admin/orders')
+  check(
+    r.status === 200 && r.text.includes('name="mail"') && r.text.includes('邮件：已自动发送') && r.text.includes(`/pickup?order=${pickOrder.order_no}`) && r.text.includes('提货页'),
+    '后台订单列表展示邮件发货状态与提货页入口',
+  )
+  r = await admin.req('/admin/orders?mail=sent&q=' + encodeURIComponent(pickOrder.order_no))
+  check(r.status === 200 && r.text.includes(pickOrder.order_no), '后台订单可按「邮件已发送」筛选')
+  db.prepare("UPDATE orders SET mail_status='failed', mail_error='模拟发信失败' WHERE id=?").run(pickOrder.id)
+  r = await admin.req('/admin/orders?mail=failed&q=' + encodeURIComponent(pickOrder.order_no))
+  check(r.status === 200 && r.text.includes(pickOrder.order_no) && r.text.includes('发送失败'), '后台订单可按「邮件发送失败」筛选并显示失败原因')
+  db.prepare("UPDATE orders SET mail_status='failed', mail_error='模拟发信失败', mail_attempts=0 WHERE id=?").run(pickOrder.id)
+  const msgBeforeRetry = autoSmtp.state.messages.length
+  r = await admin.req('/admin/system/maintenance', { method: 'POST' })
+  const retrySent = autoSmtp.state.messages.slice(msgBeforeRetry).filter((m) => recipientOf(m) === 'pickup@test.com')
+  check(
+    r.status === 302 && decodeURIComponent(r.location).includes('重发交付邮件') && db.prepare('SELECT mail_status FROM orders WHERE id=?').get(pickOrder.id).mail_status === 'sent' && retrySent.length >= 1,
+    '定时维护任务自动重试发送失败 / 未尝试的订单交付邮件',
+  )
+  db.prepare("UPDATE orders SET mail_status='failed', mail_error='模拟发信失败' WHERE id=?").run(pickOrder.id)
+  const msgBeforeResend = autoSmtp.state.messages.length
+  r = await admin.req(`/admin/orders/${pickOrder.id}/resend`, { method: 'POST', form: { back: '/admin/orders' } })
+  check(
+    r.status === 302 && decodeURIComponent(r.location).includes('ok=') && db.prepare('SELECT mail_status FROM orders WHERE id=?').get(pickOrder.id).mail_status === 'sent' && autoSmtp.state.messages.length === msgBeforeResend + 1,
+    '后台补发邮件成功后订单邮件状态更新为已发送',
+  )
+  r = await admin.req('/admin/orders/export.csv?q=' + encodeURIComponent(pickOrder.order_no))
+  check(r.status === 200 && r.text.includes('邮件状态') && r.text.includes('邮件发送时间') && r.text.includes('sent'), '订单 CSV 导出包含邮件状态与发送时间')
+
+  // 退款后：提货作废、不能重发、补发被拒绝
+  r = await admin.req(`/admin/orders/${pickOrder.id}/refund`, { method: 'POST', form: { note: '提货测试退款', back: '/admin/orders' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('ok=') && db.prepare('SELECT status FROM orders WHERE id=?').get(pickOrder.id).status === 'refunded', '后台退款提货测试订单')
+  r = await pickAnon.req(`/pickup?order=${pickOrder.order_no}`)
+  check(r.status === 200 && r.text.includes('已退款') && r.text.includes('交付内容已作废') && !r.text.includes('AUTO-DELIVER-KEY-778899'), '已退款订单在提货页显示作废提示且不展示交付内容')
+  r = await pickAnon.req('/pickup/mail', { method: 'POST', form: { order_no: pickOrder.order_no } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('已退款'), '已退款订单不能从提货页重发邮件')
+  r = await pickUser.req(`/me/orders/${pickOrder.id}/mail`, { method: 'POST' })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('已退款'), '已退款订单不能从订单详情重发邮件')
+  r = await admin.req(`/admin/orders/${pickOrder.id}/resend`, { method: 'POST', form: { back: '/admin/orders' } })
+  check(r.status === 302 && decodeURIComponent(r.location).includes('已退款') && decodeURIComponent(r.location).includes('不能再补发'), '后台不能给已退款订单补发交付邮件')
+
+  // ---- 清理：恢复未配置邮件服务并关闭假 SMTP ----
+  r = await admin.req('/admin/settings', {
+    method: 'POST',
+    form: { mail_provider: 'resend', smtp_host: '', smtp_port: '465', smtp_secure: 'tls', smtp_user: '', smtp_pass: '', smtp_pass_clear: '1', mail_from: '' },
+  })
+  check(r.status === 302 && kv('smtp_host') === '', '清理自动发货测试用 SMTP 配置')
+  await autoSmtp.close()
+
   // 13. Logout
   r = await user.req('/logout', { method: 'POST' })
   check(r.status === 302 && user.cookie === '', '退出登录清除 Cookie')

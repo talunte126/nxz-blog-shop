@@ -195,7 +195,7 @@ export async function sendMail(env: Env, to: string, subject: string, text: stri
   return p
 }
 
-/** 买家订单邮件正文（下单成功 / 后台补发共用）。 */
+/** 买家订单邮件正文（下单成功 / 后台补发 / 提货页重发 / 个人中心重发共用）。 */
 export function orderMailText(
   order: Pick<Order, 'order_no' | 'product_title' | 'points_cost' | 'discount_points' | 'delivery_type' | 'delivery_content' | 'created_at' | 'status'>,
   siteName: string,
@@ -203,6 +203,7 @@ export function orderMailText(
 ): { subject: string; text: string } {
   const site = siteName || '逆行者AI'
   const link = origin ? `${origin}/me` : '/me'
+  const pickup = origin ? `${origin}/pickup?order=${order.order_no}` : `/pickup?order=${order.order_no}`
   const lines = [
     '你好：',
     '',
@@ -215,13 +216,112 @@ export function orderMailText(
     order.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：',
     order.delivery_content || '（无）',
     '',
-    `也可以在个人中心「我的订单」随时查看：${link}`,
+    `凭订单号也可免登录自助提货（建议收藏）：${pickup}`,
+    `也可以登录后在个人中心「我的订单」随时查看：${link}`,
     '',
     '如遇内容无法使用，请保留订单号联系站长核实处理。',
     '',
     `—— ${site}`,
   ]
   return { subject: `[${site}] 兑换成功：${order.product_title}（${order.order_no}）`, text: lines.join('\n') }
+}
+
+/** 订单交付邮件状态的中文说明（个人中心 / 后台订单列表共用）。 */
+export function orderMailLabel(order: { mail_status?: string | null; mail_sent_at?: string | null; mail_error?: string | null }): string {
+  const s = order.mail_status || ''
+  if (s === 'sent') return '已自动发送'
+  if (s === 'failed') return `发送失败${order.mail_error ? `：${order.mail_error}` : ''}`
+  if (s === 'skipped') return `未发送${order.mail_error ? `（${order.mail_error}）` : ''}`
+  return '未发送'
+}
+
+export interface OrderMailOutcome {
+  ok: boolean
+  status: 'sent' | 'failed' | 'skipped'
+  error: string
+}
+
+/**
+ * 按订单号自动发货：把交付内容发到买家邮箱，并把发送结果记到订单上（后台可见、定时任务可重试）。
+ * 未配置邮件服务或没有邮箱时不抛错，返回 skipped。
+ */
+export async function deliverOrderMail(
+  env: Env,
+  order: Pick<Order, 'id' | 'order_no' | 'product_title' | 'points_cost' | 'discount_points' | 'delivery_type' | 'delivery_content' | 'created_at' | 'status'>,
+  to: string,
+  settings: { site_name?: string | null; site_url?: string | null } | null,
+  opts: { origin?: string; cfg?: MailConfig } = {},
+): Promise<OrderMailOutcome> {
+  const db = env.DB
+  const cfg = opts.cfg || (await mailConfig(env))
+  const email = str(to).trim()
+  const bump = 'mail_attempts = COALESCE(mail_attempts, 0) + 1'
+  if (!cfg.ready || !email) {
+    const error = !email ? '买家没有邮箱' : '未配置邮件服务'
+    try {
+      await db.prepare(`UPDATE orders SET mail_status = 'skipped', mail_error = ?, ${bump} WHERE id = ?`).bind(error, order.id).run()
+    } catch {
+      // 迁移未就绪时不阻断主流程
+    }
+    return { ok: false, status: 'skipped', error }
+  }
+  const site = settings?.site_name || '逆行者AI'
+  const origin = opts.origin || settings?.site_url || ''
+  const mail = orderMailText(order, site, origin)
+  let res: MailResult
+  try {
+    res = await sendMailNow(env, email, mail.subject, mail.text, cfg)
+  } catch (e) {
+    res = { ok: false, error: `发信异常：${(e as Error)?.message || e}` }
+  }
+  if (res.ok) {
+    try {
+      await db.prepare(`UPDATE orders SET mail_status = 'sent', mail_sent_at = ?, mail_error = '', ${bump} WHERE id = ?`).bind(nowIso(), order.id).run()
+    } catch {
+      // ignore
+    }
+    return { ok: true, status: 'sent', error: '' }
+  }
+  const error = String(res.error || '未知错误').slice(0, 200)
+  try {
+    await db.prepare(`UPDATE orders SET mail_status = 'failed', mail_error = ?, ${bump} WHERE id = ?`).bind(error, order.id).run()
+  } catch {
+    // ignore
+  }
+  return { ok: false, status: 'failed', error }
+}
+
+/** 定时任务：自动重试最近 3 天内发送失败（或尚未尝试）的交付邮件，最多 3 次。 */
+export async function retryFailedOrderMails(env: Env, now: Date = new Date(), limit = 10): Promise<number> {
+  const db = env.DB
+  const cfg = await mailConfig(env)
+  if (!cfg.ready) return 0
+  const since = new Date(now.getTime() - 3 * 24 * 3600 * 1000).toISOString()
+  let rows: Array<Order & { email: string | null }> = []
+  try {
+    const res = await db
+      .prepare(
+        `SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id
+         WHERE o.status != 'refunded'
+           AND o.mail_status IN ('failed', '') AND COALESCE(o.mail_attempts, 0) < 3
+           AND o.created_at >= ?
+           AND u.email IS NOT NULL AND u.email != '' AND u.email NOT LIKE '%@deleted.invalid'
+         ORDER BY o.id ASC LIMIT ?`,
+      )
+      .bind(since, limit)
+      .all<Order & { email: string | null }>()
+    rows = res.results ?? []
+  } catch {
+    return 0
+  }
+  if (!rows.length) return 0
+  const settings = await getSettings(db)
+  let sent = 0
+  for (const row of rows) {
+    const r = await deliverOrderMail(env, row, row.email || '', settings, { cfg })
+    if (r.ok) sent++
+  }
+  return sent
 }
 
 /** 买家退款通知邮件正文。 */
@@ -834,6 +934,7 @@ export interface MaintenanceResult {
   orphans?: number
   expiryNotified?: number
   alertsNotified?: number
+  mailsRetried?: number
 }
 
 /** 商品补货后通知订阅了到货提醒的用户（需要配置邮件服务）。 */
@@ -977,6 +1078,12 @@ export async function runMaintenance(
   // 到货提醒：商品恢复库存后通知订阅者
   try {
     out.alertsNotified = await notifyStockAlerts(env, db, { ctx: opts.ctx })
+  } catch {
+    // ignore
+  }
+  // 交付邮件自动重试：最近 3 天内发送失败 / 未尝试的订单邮件再发一次（最多 3 次）
+  try {
+    out.mailsRetried = await retryFailedOrderMails(env, now)
   } catch {
     // ignore
   }
