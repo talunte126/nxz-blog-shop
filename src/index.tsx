@@ -2,10 +2,10 @@ import { Hono } from 'hono'
 import { secureHeaders, NONCE } from 'hono/secure-headers'
 import type { ExecutionContext } from 'hono'
 import type { AppEnv, User } from './lib/core'
-import { getSettings, nowIso, randomString, str } from './lib/core'
+import { getSettings, nowIso, randomString, str, weakPasswordReason } from './lib/core'
 import { hashPassword, getSessionUser, sessionToken, originOk, SESSION_COOKIE } from './lib/auth'
 import { Layout, noticeFrom, withMsg } from './lib/layout'
-import { cacheVersion, runMaintenance } from './lib/ops'
+import { cacheVersion, runMaintenance, trackPageView, clientIp } from './lib/ops'
 import { ASSET_VERSION } from './lib/asset-version'
 import { registerPages } from './routes/pages'
 import { registerAdmin } from './routes/admin'
@@ -53,6 +53,49 @@ app.use('*', async (c, next) => {
     // DB not migrated yet — keep anonymous.
   }
   await next()
+})
+
+// ---------- Maintenance mode（后台可开；管理员仍可访问，访客看到维护页 503） ----------
+const MAINT_ALLOW = /^\/(?:admin(?:\/|$)|login(?:\/|$)|logout$|setup(?:\/|$)|api\/health$|mcp(?:\/|$)|assets\/|img\/|fonts\/|favicon|manifest|robots\.txt$|apple-touch)/
+app.use('*', async (c, next) => {
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next()
+  const path = new URL(c.req.url).pathname
+  if (MAINT_ALLOW.test(path)) return next()
+  let settings: Record<string, string>
+  try {
+    settings = await getSettings(c.env.DB)
+  } catch {
+    return next()
+  }
+  if (settings.maintenance_mode !== '1') return next()
+  const user = c.get('user')
+  if (user && user.role === 'admin') return next()
+  c.header('cache-control', 'no-store')
+  return c.html(
+    <Layout title="维护中" settings={settings} user={null} nonce={c.get('nonce')}>
+      <div class="auth-box">
+        <h1>站点维护中</h1>
+        <p class="muted">站长正在对站点做维护升级，请稍后再来。给你带来不便，非常抱歉。</p>
+        <p class="muted small"><a href="/login">站长登录 →</a></p>
+      </div>
+    </Layout>,
+    503,
+  )
+})
+
+// ---------- 轻量访问统计（PV/UV）：公开页面 200 响应后记录 ----------
+const TRACK_SKIP = /^\/(?:admin|api|assets|img|fonts|mcp|login|register|forgot|reset|logout|setup|search|me|img)|\/(?:favicon|manifest|robots|sitemap|rss|apple-touch)/i
+app.use('*', async (c, next) => {
+  await next()
+  if (c.req.method !== 'GET' || c.res.status !== 200) return
+  const path = new URL(c.req.url).pathname
+  if (TRACK_SKIP.test(path)) return
+  if (!/text\/html/.test(c.res.headers.get('content-type') || '')) return
+  try {
+    await trackPageView(c.env.DB, path, clientIp(c), c.req.header('user-agent') || '')
+  } catch {
+    // 统计失败不影响页面
+  }
 })
 
 // ---------- Anonymous public page edge cache (Cloudflare Cache API) ----------
@@ -162,7 +205,8 @@ app.post('/setup', async (c) => {
   const nickname = str(form.nickname).trim().slice(0, 30) || '逆行者'
   const password = str(form.password)
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.redirect(withMsg('/setup', 'err', '邮箱格式不正确'))
-  if (password.length < 8) return c.redirect(withMsg('/setup', 'err', '密码至少 8 位'))
+  const weak = weakPasswordReason(password)
+  if (weak) return c.redirect(withMsg('/setup', 'err', weak))
   const hash = await hashPassword(password)
   const existing = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<{ id: number }>()
   if (existing) {
@@ -178,13 +222,22 @@ registerMcp(app)
 registerPages(app)
 registerAdmin(app)
 
-// ---------- 404 ----------
+// ---------- 404（先查旧链接 301 重定向表） ----------
 app.notFound(async (c) => {
   let settings: Record<string, string>
   try {
     settings = await getSettings(c.env.DB)
   } catch {
     settings = {}
+  }
+  if (c.req.method === 'GET' || c.req.method === 'HEAD') {
+    try {
+      const path = new URL(c.req.url).pathname
+      const hit = await c.env.DB.prepare('SELECT to_path FROM redirects WHERE from_path = ?').bind(path).first<{ to_path: string }>()
+      if (hit && hit.to_path && hit.to_path !== path) return c.redirect(hit.to_path, 301)
+    } catch {
+      // ignore
+    }
   }
   return c.html(
     <Layout title="页面不存在" settings={settings} user={c.get('user')} nonce={c.get('nonce')}>

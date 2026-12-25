@@ -69,7 +69,7 @@ export async function getSessionUser(db: D1Database, token: string | undefined):
   const row = await db
     .prepare(
       `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`,
+       WHERE s.token_hash = ? AND s.expires_at > ? AND COALESCE(u.status, 'active') != 'banned'`,
     )
     .bind(tokenHash, nowIso())
     .first<User>()

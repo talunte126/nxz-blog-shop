@@ -56,6 +56,8 @@ export interface User {
   totp_enabled?: number
   totp_secret?: string | null
   totp_recovery?: string | null
+  status?: 'active' | 'banned' | string
+  avatar?: string
 }
 
 export interface Category {
@@ -184,6 +186,7 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   footer_text: '逆行者AI · 保留所有权利',
   icp: '',
   seo_keywords: 'AI, 博客, 积分商城, 提示词, 教程',
+  default_share_image: '',   // 默认社交分享图（文章/商品没有封面时用它）
   shop_intro: '用积分兑换数字好物。积分通过兑换码获得，联系站长购买兑换码后在此兑换。',
   theme_mode: 'light',      // light | dark | auto（auto = 跟随系统）
   accent_preset: 'orange',  // orange | blue | emerald | violet | rose（仅「纸上终端」皮肤生效）
@@ -192,9 +195,15 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   blog_layout: 'a',         // a = 对齐三列（首篇横排 + 三列等高卡片） | c = 头条大图（通栏头条 + 两列大卡）
   comments_enabled: '1',
   comments_auto_approve: '0',
+  // 全站开关：关闭注册 / 维护模式（管理员可进，访客看到维护页）/ 关闭商城
+  registration_open: '1',
+  maintenance_mode: '0',
+  shop_enabled: '1',
   checkin_points: '5',
   invite_reward: '20',
   invitee_reward: '10',
+  // 邀请奖励防刷：同一邀请人每天最多获得奖励的次数（0 = 不限制）
+  invite_daily_cap: '0',
   low_stock_threshold: '3',
   backup_keep_days: '7',
   // 邮件服务（后台「站点设置 → 邮件服务」可改；留空时回退到 Worker 环境变量）
@@ -368,4 +377,14 @@ export function plainText(markdown: string): string {
 export function csvCell(value: unknown): string {
   const s = String(value ?? '')
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+/** 基础弱密码校验：至少 8 位，不能纯数字 / 纯重复 / 常见弱口令。返回错误文案，空串表示通过。 */
+export function weakPasswordReason(pw: string): string {
+  if (pw.length < 8) return '密码至少 8 位，请换一个更长一点的密码。'
+  if (/^\d+$/.test(pw)) return '密码不能是纯数字，请混合字母或符号。'
+  if (/^(.)\1+$/.test(pw)) return '密码过于简单，请换一个更复杂的密码。'
+  const common = new Set(['password', 'password1', '12345678', '123456789', 'qwertyui', '11111111', 'abc12345', 'iloveyou', 'admin123', '88888888'])
+  if (common.has(pw.toLowerCase())) return '密码过于常见，请换一个更安全的密码。'
+  return ''
 }

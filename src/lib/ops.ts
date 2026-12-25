@@ -1,5 +1,5 @@
 import type { D1Database } from '@cloudflare/workers-types'
-import type { Env, User } from './core'
+import type { Env, Order, User } from './core'
 import { bjDay, getSettings, nowIso, randomString, sha256Hex, str } from './core'
 import { sendSmtpMail } from './smtp'
 
@@ -195,6 +195,56 @@ export async function sendMail(env: Env, to: string, subject: string, text: stri
   return p
 }
 
+/** 买家订单邮件正文（下单成功 / 后台补发共用）。 */
+export function orderMailText(
+  order: Pick<Order, 'order_no' | 'product_title' | 'points_cost' | 'discount_points' | 'delivery_type' | 'delivery_content' | 'created_at' | 'status'>,
+  siteName: string,
+  origin = '',
+): { subject: string; text: string } {
+  const site = siteName || '逆行者AI'
+  const link = origin ? `${origin}/me` : '/me'
+  const lines = [
+    '你好：',
+    '',
+    `你在「${site}」兑换的「${order.product_title}」已完成，订单信息如下：`,
+    '',
+    `订单号：${order.order_no}`,
+    `兑换时间：${order.created_at}`,
+    `实付积分：${order.points_cost}${order.discount_points ? `（优惠券已抵扣 ${order.discount_points} 积分）` : ''}`,
+    '',
+    order.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：',
+    order.delivery_content || '（无）',
+    '',
+    `也可以在个人中心「我的订单」随时查看：${link}`,
+    '',
+    '如遇内容无法使用，请保留订单号联系站长核实处理。',
+    '',
+    `—— ${site}`,
+  ]
+  return { subject: `[${site}] 兑换成功：${order.product_title}（${order.order_no}）`, text: lines.join('\n') }
+}
+
+/** 买家退款通知邮件正文。 */
+export function refundMailText(
+  order: Pick<Order, 'order_no' | 'product_title' | 'points_cost' | 'refund_note'>,
+  siteName: string,
+  origin = '',
+): { subject: string; text: string } {
+  const site = siteName || '逆行者AI'
+  const lines = [
+    '你好：',
+    '',
+    `你在「${site}」的订单 ${order.order_no}（${order.product_title}）已退款，${order.points_cost} 积分已原路退回你的账户。`,
+    order.refund_note ? `退款说明：${order.refund_note}` : '',
+    '',
+    '该订单对应的卡密 / 交付内容已作废，不再有效；积分可在个人中心查看。',
+    origin ? `个人中心：${origin}/me` : '',
+    '',
+    `—— ${site}`,
+  ].filter(Boolean)
+  return { subject: `[${site}] 订单已退款：${order.product_title}（${order.order_no}）`, text: lines.join('\n') }
+}
+
 /** Notify the site admin (email + webhook). Safe no-op when nothing is configured. */
 export async function notifyAdmin(env: Env, subject: string, text: string, ctx?: Ctx): Promise<void> {
   const cfg = await mailConfig(env)
@@ -210,6 +260,65 @@ export async function notifyAdmin(env: Env, subject: string, text: string, ctx?:
     )
   }
   await deliver(env, ctx, tasks)
+}
+
+/** 评论审核通过 / 收到回复时通知评论者与父评论作者（邮件服务未配置时静默跳过）。 */
+export async function notifyCommentPublished(
+  env: Env,
+  db: D1Database,
+  comment: { id: number; post_id: number; parent_id: number | null; author_name: string; author_email: string; content: string },
+  origin = '',
+  ctx?: Ctx,
+): Promise<void> {
+  try {
+    const cfg = await mailConfig(env)
+    if (!cfg.ready) return
+    let siteName = '逆行者AI'
+    try {
+      siteName = (await getSettings(db)).site_name || siteName
+    } catch {
+      // ignore
+    }
+    const post = await db.prepare('SELECT title, slug FROM posts WHERE id = ?').bind(comment.post_id).first<{ title: string; slug: string }>()
+    if (!post) return
+    const base = origin.replace(/\/+$/, '')
+    const link = `${base}/blog/${encodeURIComponent(post.slug)}#comment-${comment.id}`
+    const tasks: Promise<unknown>[] = []
+    if (comment.author_email) {
+      tasks.push(
+        sendMail(
+          env,
+          comment.author_email,
+          `[${siteName}] 你的评论已发布：${post.title}`,
+          `你好 ${comment.author_name}：\n\n你在《${post.title}》下的评论已经通过审核并展示：\n\n${comment.content}\n\n查看：${link}\n\n—— ${siteName}`,
+          undefined,
+          cfg,
+        ),
+      )
+    }
+    if (comment.parent_id) {
+      const parent = await db
+        .prepare('SELECT author_name, author_email FROM comments WHERE id = ?')
+        .bind(comment.parent_id)
+        .first<{ author_name: string; author_email: string }>()
+      if (parent && parent.author_email && parent.author_email.toLowerCase() !== (comment.author_email || '').toLowerCase()) {
+        tasks.push(
+          sendMail(
+            env,
+            parent.author_email,
+            `[${siteName}] ${comment.author_name} 回复了你的评论`,
+            `你好 ${parent.author_name}：\n\n${comment.author_name} 在《${post.title}》回复了你的评论：\n\n${comment.content}\n\n查看：${link}\n\n—— ${siteName}`,
+            undefined,
+            cfg,
+          ),
+        )
+      }
+    }
+    await deliver(env, ctx, tasks)
+    await db.prepare('UPDATE comments SET notified_at = ? WHERE id = ? AND notified_at IS NULL').bind(nowIso(), comment.id).run()
+  } catch {
+    // 通知失败不影响主流程
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -454,6 +563,10 @@ export interface BackupResult {
   pruned: string[]
 }
 
+/** 备份时需脱敏的设置项：邮件密钥 / SMTP 授权码 / 通知 Webhook 都含凭证 */
+export const SECRET_SETTING_KEYS = ['mail_resend_key', 'smtp_pass', 'notify_webhook']
+export const REDACTED_VALUE = '__REDACTED__'
+
 export async function runBackup(db: D1Database, bucket: R2Bucket, keepDays = 7): Promise<BackupResult> {
   const at = nowIso()
   const day = bjDay()
@@ -464,7 +577,11 @@ export async function runBackup(db: D1Database, bucket: R2Bucket, keepDays = 7):
     tables[t.name] = results ?? []
     counts[t.name] = (results ?? []).length
   }
-  const payload = JSON.stringify({ version: 1, generated_at: at, tables })
+  // 脱敏：备份 JSON 存到 R2，不把 API Key / SMTP 授权码 / Webhook 密钥明文写进去
+  tables.settings = ((tables.settings as Array<{ key: string; value: string }>) ?? []).map((row) =>
+    SECRET_SETTING_KEYS.includes(row.key) && row.value ? { ...row, value: REDACTED_VALUE } : row,
+  )
+  const payload = JSON.stringify({ version: 1, generated_at: at, redacted: SECRET_SETTING_KEYS, tables })
   const key = `backup/db/${day}.json`
   await bucket.put(key, payload, { httpMetadata: { contentType: 'application/json; charset=utf-8', cacheControl: 'private, no-store' }, customMetadata: { tables: String(Object.keys(tables).length) } })
 
@@ -499,6 +616,133 @@ export async function listBackups(bucket: R2Bucket, prefix = 'backup/db/'): Prom
   return (listed.objects ?? [])
     .map((o) => ({ key: o.key, size: Number(o.size || 0), uploaded: o.uploaded instanceof Date ? o.uploaded.toISOString() : String(o.uploaded || '') }))
     .sort((a, b) => b.key.localeCompare(a.key))
+}
+
+export interface ContentRestoreResult {
+  categories: number
+  posts: number
+  products: number
+  product_categories: number
+}
+
+/** 从 content 备份 / 上传的 JSON 恢复文章、分类与商品（按 slug 合并 upsert，不删除现有数据）。 */
+export async function restoreContent(db: D1Database, raw: unknown): Promise<ContentRestoreResult> {
+  const data = (raw || {}) as { categories?: any[]; posts?: any[]; products?: any[]; product_categories?: any[] }
+  const now = nowIso()
+  const out: ContentRestoreResult = { categories: 0, posts: 0, products: 0, product_categories: 0 }
+  const cats = Array.isArray(data.categories) ? data.categories : []
+  const catSlugById = new Map<number, string>()
+  for (const c of cats) {
+    if (!c || !c.slug) continue
+    const slug = String(c.slug).slice(0, 80)
+    const name = String(c.name || slug).slice(0, 60)
+    await db
+      .prepare(
+        `INSERT INTO categories (name, slug, description, sort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET name = excluded.name, description = excluded.description, sort = excluded.sort, updated_at = excluded.updated_at`,
+      )
+      .bind(name, slug, String(c.description || '').slice(0, 200), Number(c.sort) || 0, String(c.created_at || now), now)
+      .run()
+    const row = await db.prepare('SELECT id FROM categories WHERE slug = ?').bind(slug).first<{ id: number }>()
+    if (c.id != null && row) catSlugById.set(Number(c.id), slug)
+    out.categories++
+  }
+  const pcs = Array.isArray(data.product_categories) ? data.product_categories : []
+  for (const pc of pcs) {
+    if (!pc || !pc.name) continue
+    await db
+      .prepare('INSERT INTO product_categories (name, sort, created_at) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET sort = excluded.sort')
+      .bind(String(pc.name).slice(0, 40), Number(pc.sort) || 0, String(pc.created_at || now))
+      .run()
+    out.product_categories++
+  }
+  const posts = Array.isArray(data.posts) ? data.posts : []
+  for (const p of posts) {
+    if (!p || !p.slug || !p.title) continue
+    const slug = String(p.slug).slice(0, 80)
+    let categoryId: number | null = null
+    const oldCat = p.category_id != null ? catSlugById.get(Number(p.category_id)) : null
+    if (oldCat) {
+      const row = await db.prepare('SELECT id FROM categories WHERE slug = ?').bind(oldCat).first<{ id: number }>()
+      categoryId = row?.id ?? null
+    }
+    await db
+      .prepare(
+        `INSERT INTO posts (slug, title, excerpt, content, cover, tags, status, pinned, category_id, published_at, views, created_at, updated_at, publish_at, preview_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET title = excluded.title, excerpt = excluded.excerpt, content = excluded.content, cover = excluded.cover,
+           tags = excluded.tags, status = excluded.status, pinned = excluded.pinned, category_id = excluded.category_id,
+           published_at = excluded.published_at, updated_at = excluded.updated_at, publish_at = excluded.publish_at`,
+      )
+      .bind(
+        slug,
+        String(p.title).slice(0, 200),
+        String(p.excerpt || ''),
+        String(p.content || ''),
+        String(p.cover || ''),
+        String(p.tags || ''),
+        ['draft', 'published', 'scheduled'].includes(String(p.status)) ? String(p.status) : 'draft',
+        Number(p.pinned) ? 1 : 0,
+        categoryId,
+        p.published_at || null,
+        Number(p.views) || 0,
+        String(p.created_at || now),
+        now,
+        p.publish_at || null,
+        p.preview_token || null,
+      )
+      .run()
+    out.posts++
+  }
+  const products = Array.isArray(data.products) ? data.products : []
+  for (const p of products) {
+    if (!p || !p.slug || !p.title) continue
+    const slug = String(p.slug).slice(0, 80)
+    await db
+      .prepare(
+        `INSERT INTO products (slug, title, summary, description, cover, price_points, stock, delivery_type, delivery_text, status, sort, created_at, updated_at, category, limit_per_user)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET title = excluded.title, summary = excluded.summary, description = excluded.description, cover = excluded.cover,
+           price_points = excluded.price_points, delivery_type = excluded.delivery_type, delivery_text = excluded.delivery_text,
+           status = excluded.status, sort = excluded.sort, updated_at = excluded.updated_at, category = excluded.category, limit_per_user = excluded.limit_per_user`,
+      )
+      .bind(
+        slug,
+        String(p.title).slice(0, 200),
+        String(p.summary || ''),
+        String(p.description || ''),
+        String(p.cover || ''),
+        Math.max(0, Number(p.price_points) || 0),
+        Number(p.stock ?? 0),
+        String(p.delivery_type) === 'text' ? 'text' : 'card',
+        String(p.delivery_text || ''),
+        String(p.status) === 'hidden' ? 'hidden' : 'active',
+        Number(p.sort) || 0,
+        String(p.created_at || now),
+        now,
+        String(p.category || '').slice(0, 40),
+        Math.max(0, Number(p.limit_per_user) || 0),
+      )
+      .run()
+    out.products++
+  }
+  return out
+}
+
+/** 记录一次页面访问（PV 按天+路径累加；UV 用访客指纹按天去重）。失败不影响主流程。 */
+export async function trackPageView(db: D1Database, rawPath: string, ip: string, ua: string): Promise<void> {
+  try {
+    const path = rawPath.split('?')[0].slice(0, 160)
+    const day = bjDay()
+    await db
+      .prepare('INSERT INTO page_views (day, path, n) VALUES (?, ?, 1) ON CONFLICT(day, path) DO UPDATE SET n = n + 1')
+      .bind(day, path)
+      .run()
+    const vh = await visitorHash(ip, ua, day)
+    await db.prepare('INSERT OR IGNORE INTO daily_visitors (day, vhash) VALUES (?, ?)').bind(day, vh).run()
+  } catch {
+    // 统计失败不影响页面
+  }
 }
 
 /** Collect every /img/... key referenced by posts, products or settings. */
@@ -597,19 +841,30 @@ export async function notifyStockAlerts(env: Env, db: D1Database, opts: { produc
   const cfg = await mailConfig(env)
   if (!cfg.ready) return 0
   try {
-    const sql = `SELECT a.id AS alert_id, a.email, p.title, p.stock, p.slug
+    let siteName = '逆行者AI'
+    let origin = ''
+    try {
+      const s = await getSettings(db)
+      siteName = s.site_name || siteName
+      origin = (s.site_url || env.SITE_URL || '').replace(/\/+$/, '')
+    } catch {
+      // ignore
+    }
+    const sql = `SELECT a.id AS alert_id, a.email, a.unsub_token, p.title, p.stock, p.slug
       FROM stock_alerts a JOIN products p ON p.id = a.product_id
       WHERE a.notified_at IS NULL AND p.status = 'active' AND (p.stock = -1 OR p.stock > 0)${opts.productId ? ' AND p.id = ?' : ''}
       ORDER BY a.id LIMIT 200`
     const stmt = opts.productId ? db.prepare(sql).bind(opts.productId) : db.prepare(sql)
-    const { results } = await stmt.all<{ alert_id: number; email: string; title: string; stock: number; slug: string }>()
+    const { results } = await stmt.all<{ alert_id: number; email: string; unsub_token: string; title: string; stock: number; slug: string }>()
     let n = 0
     for (const r of results ?? []) {
+      const productUrl = origin ? `${origin}/shop/${encodeURIComponent(r.slug)}` : `/shop/${encodeURIComponent(r.slug)}`
+      const unsubUrl = r.unsub_token ? `${origin || ''}/shop/alerts/unsubscribe?token=${encodeURIComponent(r.unsub_token)}` : ''
       const sent = await sendMail(
         env,
         r.email,
-        `[逆行者AI] 你关注的好物补货了：${r.title}`,
-        `你好：\n\n你订阅的「${r.title}」已经补货，现在可以兑换了。\n\n商品页：/shop/${encodeURIComponent(r.slug)}\n\n—— 逆行者AI`,
+        `[${siteName}] 你关注的好物补货了：${r.title}`,
+        `你好：\n\n你订阅的「${r.title}」已经补货，现在可以兑换了。\n\n商品页：${productUrl}\n${unsubUrl ? `\n不想再收到这类提醒？退订：${unsubUrl}\n` : ''}\n—— ${siteName}`,
         opts.ctx,
         cfg,
       )
@@ -649,6 +904,20 @@ export async function runMaintenance(
   await db.prepare('DELETE FROM email_codes WHERE expires_at < ?').bind(new Date(now.getTime() - 24 * 3600 * 1000).toISOString()).run()
   out.attempts = (await db.prepare('DELETE FROM login_attempts WHERE ts < ?').bind(Date.now() - 24 * 3600 * 1000).run()).meta.changes ?? 0
   out.views = (await db.prepare('DELETE FROM post_views WHERE created_at < ?').bind(new Date(now.getTime() - 120 * 24 * 3600 * 1000).toISOString()).run()).meta.changes ?? 0
+  // 过期兑换码落库为 expired（前台核对时也仍会按 expires_at 判定）
+  try {
+    await db.prepare("UPDATE redeem_codes SET status = 'expired' WHERE status = 'unused' AND expires_at IS NOT NULL AND expires_at <= ?").bind(nowStr).run()
+  } catch {
+    // ignore
+  }
+  // 访问统计保留 365 天
+  try {
+    const cutoffDay = bjDay(now.getTime() - 365 * 24 * 3600 * 1000)
+    await db.prepare('DELETE FROM page_views WHERE day < ?').bind(cutoffDay).run()
+    await db.prepare('DELETE FROM daily_visitors WHERE day < ?').bind(cutoffDay).run()
+  } catch {
+    // ignore
+  }
   try {
     await db.prepare('DELETE FROM api_key_logs WHERE id NOT IN (SELECT id FROM api_key_logs ORDER BY id DESC LIMIT 5000)').run()
   } catch {

@@ -125,8 +125,8 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
   const base = (settings.site_url || '').replace(/\/+$/, '')
   const canonical = base && seo?.path ? `${base}${seo.path}` : ''
   const desc = seo?.description || settings.seo_keywords || subtitle
-  // og:image 必须是绝对地址，爬虫/社交卡片不会解析相对路径
-  const rawImage = seo?.image || ''
+  // og:image 必须是绝对地址，爬虫/社交卡片不会解析相对路径；没有封面时用后台设置的默认分享图
+  const rawImage = seo?.image || settings.default_share_image || ''
   const ogImage = rawImage && !/^https?:\/\//i.test(rawImage) ? `${base}${rawImage.startsWith('/') ? '' : '/'}${rawImage}` : rawImage
   return (
     <html lang="zh-CN" data-theme={mode} data-theme-mode={mode} data-accent={accent} data-skin={skin} data-width={width} data-tc-light={skinColors.light} data-tc-dark={skinColors.dark}>
@@ -147,11 +147,43 @@ const Doc: FC<PropsWithChildren<DocProps>> = ({ title, settings, seo, bodyClass,
         {ogImage ? <meta property="og:image" content={ogImage} /> : null}
         <meta name="twitter:card" content={ogImage ? 'summary_large_image' : 'summary'} />
         <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+        <link rel="manifest" href="/manifest.json" />
         <link rel="alternate" type="application/rss+xml" title={`${siteName} · RSS`} href="/rss.xml" />
         <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
         <link rel="stylesheet" href={STYLE_ASSET} />
         <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeBoot(skinColors.light, skinColors.dark) }} />
-        {seo?.jsonLd ? <script type="application/ld+json" nonce={nonce} dangerouslySetInnerHTML={{ __html: seo.jsonLd }} /> : null}
+        {seo?.jsonLd ? (
+          <script type="application/ld+json" nonce={nonce} dangerouslySetInnerHTML={{ __html: seo.jsonLd }} />
+        ) : (
+          <script
+            type="application/ld+json"
+            nonce={nonce}
+            dangerouslySetInnerHTML={{
+              __html: JSON.stringify({
+                '@context': 'https://schema.org',
+                '@graph': [
+                  {
+                    '@type': 'Organization',
+                    name: siteName,
+                    url: `${base || ''}/`,
+                    description: desc || subtitle,
+                  },
+                  {
+                    '@type': 'WebSite',
+                    name: siteName,
+                    url: `${base || ''}/`,
+                    potentialAction: {
+                      '@type': 'SearchAction',
+                      target: `${base || ''}/search?q={search_term_string}`,
+                      'query-input': 'required name=search_term_string',
+                    },
+                  },
+                ],
+              }),
+            }}
+          />
+        )}
       </head>
       <body class={bodyClass}>
         {children}
@@ -234,7 +266,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
                     <a class={navClass(active, 'register')} aria-current={ariaCurrent(active, 'register')} href="/register">注册</a>
                   </>
                 )}
-                <a class="shop-link" href="/shop">积分商城 <span aria-hidden="true">↗</span></a>
+                {settings.shop_enabled === '0' ? null : <a class="shop-link" href="/shop">积分商城 <span aria-hidden="true">↗</span></a>}
               </nav>
             </div>
           </div>
@@ -252,7 +284,11 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
             <nav class="site-nav" aria-label="主导航">
               <a class={navClass(active, 'home')} aria-current={ariaCurrent(active, 'home')} href="/">首页</a>
               <a class={navClass(active, 'blog')} aria-current={ariaCurrent(active, 'blog')} href="/blog">博客</a>
-              <a class={navClass(active, 'shop')} aria-current={ariaCurrent(active, 'shop')} href="/shop">积分商城</a>
+              {settings.shop_enabled === '0' ? null : (
+                <a class={navClass(active, 'shop')} aria-current={ariaCurrent(active, 'shop')} href="/shop">
+                  积分商城
+                </a>
+              )}
               <a class={navClass(active, 'search')} aria-current={ariaCurrent(active, 'search')} href="/search">搜索</a>
               {user ? (
                 <>
@@ -308,6 +344,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
               <a href="/shop">积分商城</a>
               <a href="/search">搜索</a>
               <a href="/tags">标签</a>
+              <a href="/archive">归档</a>
               <a href="/about">关于</a>
               <a href="/rss.xml">RSS</a>
               {user ? <a href="/me">个人中心</a> : <a href="/login">登录</a>}
@@ -330,6 +367,7 @@ export const Layout: FC<PropsWithChildren<LayoutProps>> = (props) => {
               <a href="/me">个人中心</a>
               <a href="/search">搜索</a>
               <a href="/tags">标签</a>
+              <a href="/archive">归档</a>
               <a href="/about">关于</a>
               <a href="/shipping">发货说明</a>
               <a href="/privacy">隐私政策</a>

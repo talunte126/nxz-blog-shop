@@ -192,6 +192,7 @@ export async function redeemPointsCode(db: D1Database, userId: number, rawCode: 
     .bind(code)
     .first<{ id: number; code: string; points: number; status: string; expires_at: string | null }>()
   if (!row) return { ok: false, error: '兑换码不存在' }
+  if (row.status === 'expired') return { ok: false, error: '兑换码已过期' }
   if (row.status !== 'unused') return { ok: false, error: row.status === 'used' ? '兑换码已被使用' : '兑换码已失效' }
   if (row.expires_at && row.expires_at <= now) return { ok: false, error: '兑换码已过期' }
 

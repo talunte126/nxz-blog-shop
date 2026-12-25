@@ -35,11 +35,17 @@ import {
   fmtDatetimeLocal,
   imageSize,
   listBackups,
+  notifyAdmin,
+  notifyCommentPublished,
   notifyStockAlerts,
+  orderMailText,
   parseDatetimeLocal,
+  refundMailText,
+  restoreContent,
   runBackup,
   runMaintenance,
   mailConfig,
+  sendMail,
   sendMailNow,
 } from '../lib/ops'
 
@@ -1491,8 +1497,9 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                         <button class="btn btn-sm ghost" type="submit">补发邮件</button>
                       </form>
                       {o.status !== 'refunded' ? (
-                        <form method="post" action={`/admin/orders/${o.id}/refund`} class="inline-form" data-confirm="确定为该订单退积分？积分会退回用户账户，订单标记为已退款（卡密不会自动回收到库存）。">
+                        <form method="post" action={`/admin/orders/${o.id}/refund`} class="inline-form" data-confirm="确定为该订单退积分？积分退回用户账户，订单标记为已退款，已发出的卡密会作废、文本商品恢复库存，并邮件通知买家。此操作不可撤销。">
                           <input type="hidden" name="back" value={here} />
+                          <input type="number" name="refund_points" min="0" placeholder="部分退分（留空全退）" aria-label="退款积分数（留空全额退款）" inputmode="numeric" autocomplete="off" style="width: 9em" />
                           <input type="text" name="note" placeholder="退款原因（可选）" maxlength={60} aria-label="退款原因" autocomplete="off" />
                           <button class="btn btn-sm danger" type="submit">退积分</button>
                         </form>
@@ -1556,13 +1563,8 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const settings = await getSettings(db)
     const site = settings.site_name || '逆行者AI'
     const siteUrl = settings.site_url || new URL(c.req.url).origin
-    const mail = await sendMailNow(
-      c.env,
-      order.email,
-      `[${site}] 订单补发：${order.product_title}`,
-      `你好：\n\n这是你在${site}兑换订单的补发通知。\n\n订单号：${order.order_no}\n商品：${order.product_title}\n积分：${order.points_cost}\n\n交付内容：\n${order.delivery_content}\n\n查看订单：${siteUrl}/me\n\n—— ${site}`,
-      cfg,
-    )
+    const mailBody = orderMailText(order, site, siteUrl)
+    const mail = await sendMailNow(c.env, order.email, mailBody.subject, mailBody.text, cfg)
     await audit(db, c.get('user') as User, 'order_resend', order.order_no, order.email, ipOf(c))
     if (!mail.ok) return c.redirect(withMsg(back, 'err', `补发失败：${mail.error}；可直接展开交付内容复制给用户`))
     return c.redirect(withMsg(back, 'ok', `已向 ${order.email} 补发订单 ${order.order_no} 的交付内容`))
@@ -1579,13 +1581,39 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<Order>()
     if (!order) return c.notFound()
     if (order.status === 'refunded') return c.redirect(withMsg(back, 'err', '该订单已经退过积分了'))
+    // 可选：只退部分积分（留空或大于实付则按实付全额退）
+    const partialRaw = str(form.refund_points).trim()
+    const partial = /^\d{1,9}$/.test(partialRaw) ? Number.parseInt(partialRaw, 10) : 0
+    const full = Math.max(0, Number(order.points_cost || 0))
+    const refund = partial > 0 && partial < full ? partial : full
     const now = nowIso()
     const upd = await db
       .prepare("UPDATE orders SET status = 'refunded', refunded_at = ?, refund_note = ?, updated_at = ? WHERE id = ? AND status != 'refunded'")
-      .bind(now, note, now, id)
+      .bind(now, refund < full ? `${note}（部分退款 ${refund}/${full}）` : note, now, id)
       .run()
     if ((upd.meta.changes ?? 0) !== 1) return c.redirect(withMsg(back, 'err', '该订单已经退过积分了'))
-    const refund = Math.max(0, Number(order.points_cost || 0))
+    // 收回交付物：已发出的卡密作废（disabled 保留追溯），文本商品恢复库存
+    let revokedCards = 0
+    const soldCards = await db.prepare("SELECT id FROM product_cards WHERE order_id = ? AND status = 'sold'").bind(id).all<{ id: number }>()
+    for (const card of soldCards.results ?? []) {
+      const r = await db.prepare("UPDATE product_cards SET status = 'disabled' WHERE id = ? AND status = 'sold'").bind(card.id).run()
+      if ((r.meta.changes ?? 0) === 1) revokedCards++
+    }
+    let restoredStock = 0
+    if (revokedCards > 0 && order.product_id) {
+      await recomputeCardStock(db, order.product_id)
+    } else if (order.product_id && order.delivery_type === 'text') {
+      const r = await db.prepare('UPDATE products SET stock = stock + 1, updated_at = ? WHERE id = ? AND stock >= 0').bind(now, order.product_id).run()
+      restoredStock = r.meta.changes ?? 0
+    }
+    // 释放优惠券核销（券可再次使用，已用次数回退）
+    if (order.coupon_code) {
+      const rel = await db.prepare('DELETE FROM coupon_redemptions WHERE order_id = ?').bind(id).run()
+      if ((rel.meta.changes ?? 0) > 0) {
+        await db.prepare('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').bind(order.coupon_code).run()
+      }
+    }
+    // 退积分
     if (refund > 0) {
       await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(refund, order.user_id).run()
       const fresh = await db.prepare('SELECT points FROM users WHERE id = ?').bind(order.user_id).first<{ points: number }>()
@@ -1594,9 +1622,26 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         .bind(order.user_id, refund, fresh?.points ?? 0, order.order_no, `订单退款：${order.product_title}（${note}）`, now)
         .run()
     }
+    // 邮件通知买家（含退款说明与作废提示；发信失败不影响退款）
+    const buyer = await db.prepare('SELECT email, status FROM users WHERE id = ?').bind(order.user_id).first<{ email: string; status?: string }>()
+    const buyerEmail = buyer && buyer.status !== 'deleted' && !/@deleted\.invalid$/i.test(buyer.email) ? buyer.email : ''
+    try {
+      const cfg = await mailConfig(c.env)
+      if (cfg.ready && buyerEmail) {
+        const settings = await getSettings(db)
+        const refunded = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<Order>()
+        if (refunded) {
+          const m = refundMailText(refunded, settings.site_name || '逆行者AI', settings.site_url || new URL(c.req.url).origin)
+          void sendMail(c.env, buyerEmail, m.subject, m.text, ctxOf(c), cfg)
+        }
+      }
+    } catch {
+      // ignore
+    }
     await bumpCacheVersion(db)
-    await audit(db, admin, 'order_refund', order.order_no, `${refund} 积分 · ${note}`, ipOf(c))
-    return c.redirect(withMsg(back, 'ok', `已退回 ${refund} 积分，订单 ${order.order_no} 标记为已退款`))
+    await audit(db, admin, 'order_refund', order.order_no, `${refund} 积分 · 作废卡密 ${revokedCards} 张 · 恢复库存 ${restoredStock} · ${note}`, ipOf(c))
+    const extras = [revokedCards > 0 ? `作废 ${revokedCards} 张卡密` : '', restoredStock > 0 ? '恢复 1 件库存' : ''].filter(Boolean).join('，')
+    return c.redirect(withMsg(back, 'ok', `已退回 ${refund} 积分${extras ? `，${extras}` : ''}，订单 ${order.order_no} 标记为已退款${buyerEmail ? '，已邮件通知买家' : ''}`))
   })
 
   // ---------- Users ----------
@@ -1604,54 +1649,337 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     const db = c.env.DB
     const settings = await getSettings(db)
     const { ok, err } = noticeFrom((k) => c.req.query(k))
-    const q = str(c.req.query('q')).trim()
-    const stmt = db.prepare(
-      `SELECT id, email, nickname, role, points, created_at, last_login_at, invite_code, invited_by, totp_enabled FROM users
-       ${q ? 'WHERE email LIKE ? OR nickname LIKE ? OR invite_code LIKE ?' : ''} ORDER BY id DESC LIMIT 300`,
-    )
-    const { results: users } = await (q ? stmt.bind(`%${q}%`, `%${q}%`, `%${q}%`) : stmt).all<User>()
+    const q = str(c.req.query('q')).trim().slice(0, 60)
+    const statusFilter = str(c.req.query('status')).trim()
+    const page = Math.max(1, toInt(c.req.query('page'), 1))
+    const PAGE = 30
+    const conds: string[] = ['1 = 1']
+    const binds: Array<string | number> = []
+    if (q) {
+      conds.push('(email LIKE ? OR nickname LIKE ? OR invite_code LIKE ?)')
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`)
+    }
+    if (statusFilter === 'banned' || statusFilter === 'deleted') {
+      conds.push('status = ?')
+      binds.push(statusFilter)
+    } else if (statusFilter === 'active') {
+      conds.push("COALESCE(status, 'active') = 'active'")
+    }
+    const whereSql = conds.join(' AND ')
+    const total = (await db.prepare(`SELECT COUNT(*) AS n FROM users WHERE ${whereSql}`).bind(...binds).first<{ n: number }>())?.n ?? 0
+    const totalPages = Math.max(1, Math.ceil(total / PAGE))
+    const safePage = Math.min(page, totalPages)
+    const { results: users } = await db
+      .prepare(
+        `SELECT id, email, nickname, role, points, created_at, last_login_at, invite_code, invited_by, totp_enabled, status, avatar FROM users
+         WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      )
+      .bind(...binds, PAGE, (safePage - 1) * PAGE)
+      .all<User>()
+    const qsOf = (p: number) => {
+      const sp = new URLSearchParams()
+      if (q) sp.set('q', q)
+      if (statusFilter) sp.set('status', statusFilter)
+      if (p > 1) sp.set('page', String(p))
+      const s = sp.toString()
+      return `/admin/users${s ? `?${s}` : ''}`
+    }
     return c.html(
       <AdminLayout nonce={c.get('nonce')} title="用户管理" settings={settings} user={c.get('user')} tab="users" ok={ok} err={err} counts={c.get('nav')}>
         <div class="page-head">
           <h1>用户管理</h1>
-          <p>手动调整用户积分（例如线下转账后补发）；也可以为忘记密码的用户生成一次性重置链接（60 分钟内有效，只能使用一次）。</p>
+          <p>共 {total} 位用户。可调整积分、生成重置链接、查看详情、封禁 / 解封、设置管理员或注销（匿名化）账号；封禁会让该用户立即下线且无法登录。</p>
         </div>
         <form method="get" action="/admin/users" class="search-form" role="search">
           <input type="search" name="q" value={q} placeholder="搜索邮箱 / 昵称 / 邀请码…" aria-label="搜索用户" autocomplete="off" enterkeyhint="search" />
+          <label class="sr-only" for="user-status">账号状态</label>
+          <select id="user-status" name="status" class="select-sm">
+            <option value="" selected={!statusFilter}>全部状态</option>
+            <option value="active" selected={statusFilter === 'active'}>正常</option>
+            <option value="banned" selected={statusFilter === 'banned'}>已封禁</option>
+            <option value="deleted" selected={statusFilter === 'deleted'}>已注销</option>
+          </select>
           <button class="btn btn-sm ghost" type="submit">搜索</button>
         </form>
         <div class="table-wrap">
           <table class="table">
-            <thead><tr><th>ID</th><th>邮箱</th><th>昵称</th><th>角色</th><th>积分</th><th>2FA</th><th>注册时间</th><th>调整积分</th><th>操作</th></tr></thead>
+            <thead><tr><th>ID</th><th>邮箱</th><th>昵称</th><th>角色</th><th>积分</th><th>状态</th><th>2FA</th><th>注册时间</th><th>调整积分</th><th>操作</th></tr></thead>
             <tbody>
-              {users.map((u) => (
-                <tr>
-                  <td>{u.id}</td>
-                  <td>{u.email}</td>
-                  <td>{u.nickname}</td>
-                  <td>{u.role === 'admin' ? '管理员' : '用户'}</td>
-                  <td><strong>{u.points}</strong></td>
-                  <td>{u.totp_enabled ? <span class="badge ok">已开启</span> : <span class="muted small">未开启</span>}</td>
-                  <td>{fmtDate(u.created_at)}</td>
-                  <td>
-                    <form method="post" action={`/admin/users/${u.id}/points`} class="inline-form adjust-form">
-                      <input type="number" name="delta" placeholder="+/-积分" aria-label={`为用户 ${u.email} 调整积分`} required inputmode="numeric" autocomplete="off" />
-                      <input type="text" name="note" placeholder="原因" aria-label="调整原因" maxlength={60} autocomplete="off" />
-                      <button class="btn btn-sm" type="submit">调整</button>
-                    </form>
-                  </td>
-                  <td>
-                    <form method="post" action={`/admin/users/${u.id}/reset-link`} class="inline-form">
-                      <button class="btn btn-sm ghost" type="submit">生成重置链接</button>
-                    </form>
-                  </td>
-                </tr>
-              ))}
+              {users.map((u) => {
+                const st = u.status || 'active'
+                return (
+                  <tr>
+                    <td>{u.id}</td>
+                    <td><a href={`/admin/users/${u.id}`}>{u.email}</a></td>
+                    <td>{u.nickname}</td>
+                    <td>{u.role === 'admin' ? '管理员' : '用户'}</td>
+                    <td><strong>{u.points}</strong></td>
+                    <td>
+                      {st === 'banned' ? <span class="badge bad">已封禁</span> : st === 'deleted' ? <span class="badge">已注销</span> : <span class="badge ok">正常</span>}
+                    </td>
+                    <td>{u.totp_enabled ? <span class="badge ok">已开启</span> : <span class="muted small">未开启</span>}</td>
+                    <td>{fmtDate(u.created_at)}</td>
+                    <td>
+                      <form method="post" action={`/admin/users/${u.id}/points`} class="inline-form adjust-form">
+                        <input type="number" name="delta" placeholder="+/-积分" aria-label={`为用户 ${u.email} 调整积分`} required inputmode="numeric" autocomplete="off" />
+                        <input type="text" name="note" placeholder="原因" aria-label="调整原因" maxlength={60} autocomplete="off" />
+                        <button class="btn btn-sm" type="submit">调整</button>
+                      </form>
+                    </td>
+                    <td>
+                      <div class="row-actions">
+                        <a class="btn btn-sm ghost" href={`/admin/users/${u.id}`}>详情</a>
+                        <form method="post" action={`/admin/users/${u.id}/reset-link`} class="inline-form">
+                          <button class="btn btn-sm ghost" type="submit">生成重置链接</button>
+                        </form>
+                        {st === 'deleted' ? null : st === 'banned' ? (
+                          <form method="post" action={`/admin/users/${u.id}/unban`} class="inline-form">
+                            <button class="btn btn-sm ghost" type="submit">解封</button>
+                          </form>
+                        ) : u.role === 'admin' ? null : (
+                          <form method="post" action={`/admin/users/${u.id}/ban`} class="inline-form" data-confirm="封禁后该用户会立即下线且无法登录，确定封禁？">
+                            <button class="btn btn-sm danger" type="submit">封禁</button>
+                          </form>
+                        )}
+                        {st === 'deleted' ? null : u.role === 'admin' ? (
+                          <form method="post" action={`/admin/users/${u.id}/role`} class="inline-form" data-confirm="确定取消该用户的管理员权限？">
+                            <input type="hidden" name="role" value="user" />
+                            <button class="btn btn-sm ghost" type="submit">取消管理员</button>
+                          </form>
+                        ) : (
+                          <form method="post" action={`/admin/users/${u.id}/role`} class="inline-form" data-confirm="确定把该用户设为管理员？管理员可访问整个后台。">
+                            <input type="hidden" name="role" value="admin" />
+                            <button class="btn btn-sm ghost" type="submit">设为管理员</button>
+                          </form>
+                        )}
+                        {st === 'deleted' ? null : (
+                          <form method="post" action={`/admin/users/${u.id}/delete`} class="inline-form" data-confirm="确定注销（匿名化）该用户？邮箱、昵称、头像与密码会被清除，无法恢复。">
+                            <button class="btn btn-sm danger" type="submit">注销</button>
+                          </form>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>
+        {totalPages > 1 ? (
+          <nav class="pager" aria-label="分页导航">
+            {safePage > 1 ? <a class="btn ghost btn-sm" href={qsOf(safePage - 1)} rel="prev">← 上一页</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">← 上一页</span>}
+            <span class="pager-info muted small">第 {safePage} / {totalPages} 页</span>
+            {safePage < totalPages ? <a class="btn ghost btn-sm" href={qsOf(safePage + 1)} rel="next">下一页 →</a> : <span class="btn ghost btn-sm disabled" aria-disabled="true">下一页 →</span>}
+          </nav>
+        ) : null}
       </AdminLayout>,
     )
+  })
+
+  app.get('/admin/users/:id', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const id = toInt(c.req.param('id'))
+    const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<User>()
+    if (!u) return c.notFound()
+    const { results: orders } = await db.prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 20').bind(id).all<Order>()
+    const { results: logs } = await db
+      .prepare('SELECT * FROM point_logs WHERE user_id = ? ORDER BY id DESC LIMIT 30')
+      .bind(id)
+      .all<{ id: number; delta: number; balance_after: number; type: string; note: string; created_at: string }>()
+    const { results: comments } = await db
+      .prepare(
+        `SELECT c.id, c.author_name, c.content, c.status, c.created_at, p.title AS post_title, p.slug AS post_slug
+         FROM comments c LEFT JOIN posts p ON p.id = c.post_id
+         WHERE c.user_id = ? OR c.author_email = ? ORDER BY c.id DESC LIMIT 20`,
+      )
+      .bind(id, u.email)
+      .all<{ id: number; author_name: string; content: string; status: string; created_at: string; post_title: string | null; post_slug: string | null }>()
+    const { results: sessions } = await db
+      .prepare('SELECT created_at, expires_at, user_agent FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 10')
+      .bind(id, nowIso())
+      .all<{ created_at: string; expires_at: string; user_agent: string | null }>()
+    const orderTotal = (await db.prepare('SELECT COUNT(*) AS n FROM orders WHERE user_id = ?').bind(id).first<{ n: number }>())?.n ?? 0
+    const st = u.status || 'active'
+    return c.html(
+      <AdminLayout nonce={c.get('nonce')} title={`用户：${u.nickname || u.email}`} settings={settings} user={c.get('user')} tab="users" counts={c.get('nav')}>
+        <a class="back" href="/admin/users">← 返回用户管理</a>
+        <div class="page-head">
+          <h1>{u.nickname || u.email}</h1>
+          <p>
+            {u.email} · ID {u.id} · {u.role === 'admin' ? '管理员' : '普通用户'} ·{' '}
+            {st === 'banned' ? <span class="badge bad">已封禁</span> : st === 'deleted' ? <span class="badge">已注销</span> : <span class="badge ok">正常</span>}
+          </p>
+        </div>
+        <div class="stat-row">
+          <div class="stat-card"><span class="stat-label">积分余额</span><strong class="stat-value">{u.points}</strong></div>
+          <div class="stat-card"><span class="stat-label">订单数</span><strong class="stat-value">{orderTotal}</strong></div>
+          <div class="stat-card"><span class="stat-label">注册时间</span><strong class="stat-value stat-value-sm">{fmtDate(u.created_at)}</strong></div>
+          <div class="stat-card"><span class="stat-label">最近登录</span><strong class="stat-value stat-value-sm">{u.last_login_at ? fmtDate(u.last_login_at) : '从未'}</strong></div>
+        </div>
+        <section class="section">
+          <h2>最近订单</h2>
+          {orders.length === 0 ? (
+            <p class="empty">还没有订单。</p>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead><tr><th>订单号</th><th>商品</th><th>实付</th><th>状态</th><th>时间</th></tr></thead>
+                <tbody>
+                  {orders.map((o) => (
+                    <tr>
+                      <td><code>{o.order_no}</code></td>
+                      <td>{o.product_title}</td>
+                      <td>{o.points_cost}</td>
+                      <td>{o.status === 'refunded' ? <span class="badge bad">已退款</span> : <span class="badge ok">已完成</span>}</td>
+                      <td>{fmtDateTime(o.created_at)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+        <section class="section">
+          <h2>积分流水（最近 30 条）</h2>
+          {logs.length === 0 ? (
+            <p class="empty">暂无积分记录。</p>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead><tr><th>时间</th><th>类型</th><th>变动</th><th>余额</th><th>说明</th></tr></thead>
+                <tbody>
+                  {logs.map((l) => (
+                    <tr>
+                      <td>{fmtDateTime(l.created_at)}</td>
+                      <td>{l.type}</td>
+                      <td>{l.delta >= 0 ? `+${l.delta}` : l.delta}</td>
+                      <td>{l.balance_after}</td>
+                      <td>{l.note}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+        <section class="section">
+          <h2>最近评论</h2>
+          {comments.length === 0 ? (
+            <p class="empty">还没有评论。</p>
+          ) : (
+            <ul class="comment-list">
+              {comments.map((cm) => (
+                <li class="comment">
+                  <div class="comment-head">
+                    <strong>{cm.author_name}</strong>
+                    <span class="muted small">{fmtDateTime(cm.created_at)} · {cm.status === 'approved' ? '已通过' : cm.status === 'pending' ? '待审核' : cm.status}</span>
+                  </div>
+                  <p class="comment-body">{cm.content}</p>
+                  {cm.post_title ? <p class="muted small">文章：{cm.post_slug ? <a href={`/blog/${encodeURIComponent(cm.post_slug)}`}>{cm.post_title}</a> : cm.post_title}</p> : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section class="section">
+          <h2>活跃登录会话</h2>
+          {sessions.length === 0 ? (
+            <p class="empty">当前没有活跃会话。</p>
+          ) : (
+            <ul class="sess-list">
+              {sessions.map((s) => (
+                <li>
+                  <div>
+                    <strong>{fmtDateTime(s.created_at)} 登录</strong>
+                    <div class="muted small">有效期至 {fmtDate(s.expires_at)} · {(s.user_agent || '未知浏览器').slice(0, 90)}</div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </AdminLayout>,
+    )
+  })
+
+  app.post('/admin/users/:id/ban', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const admin = c.get('user') as User
+    if (id === admin.id) return c.redirect(withMsg('/admin/users', 'err', '不能封禁自己'))
+    const target = await db.prepare('SELECT id, email, role, status FROM users WHERE id = ?').bind(id).first<User>()
+    if (!target) return c.notFound()
+    if (target.role === 'admin') return c.redirect(withMsg('/admin/users', 'err', '不能封禁管理员，请先取消其管理员权限'))
+    await db.prepare("UPDATE users SET status = 'banned' WHERE id = ?").bind(id).run()
+    await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id).run()
+    await db.prepare('DELETE FROM auth_tokens WHERE user_id = ?').bind(id).run()
+    await audit(db, admin, 'user_ban', `user:${id}`, target.email, ipOf(c))
+    return c.redirect(withMsg('/admin/users', 'ok', `已封禁 ${target.email}，其登录会话已全部失效`))
+  })
+
+  app.post('/admin/users/:id/unban', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const target = await db.prepare('SELECT id, email, status FROM users WHERE id = ?').bind(id).first<User>()
+    if (!target) return c.notFound()
+    await db.prepare("UPDATE users SET status = 'active' WHERE id = ?").bind(id).run()
+    await audit(db, c.get('user') as User, 'user_unban', `user:${id}`, target.email, ipOf(c))
+    return c.redirect(withMsg('/admin/users', 'ok', `已解封 ${target.email}`))
+  })
+
+  app.post('/admin/users/:id/role', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const admin = c.get('user') as User
+    const form = await c.req.parseBody()
+    const role = str(form.role) === 'admin' ? 'admin' : 'user'
+    const target = await db.prepare('SELECT id, email, role, status FROM users WHERE id = ?').bind(id).first<User>()
+    if (!target) return c.notFound()
+    if (target.status === 'deleted') return c.redirect(withMsg('/admin/users', 'err', '该账号已注销，不能修改角色'))
+    if (id === admin.id && role !== 'admin') return c.redirect(withMsg('/admin/users', 'err', '不能取消自己的管理员权限，请让另一位管理员操作'))
+    if (target.role === 'admin' && role === 'user') {
+      const others =
+        (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND id != ? AND COALESCE(status, 'active') != 'deleted'").bind(id).first<{ n: number }>())?.n ?? 0
+      if (others === 0) return c.redirect(withMsg('/admin/users', 'err', '至少要保留一位管理员'))
+    }
+    await db.prepare('UPDATE users SET role = ? WHERE id = ?').bind(role, id).run()
+    await audit(db, admin, 'user_role', `user:${id}`, `${target.role || 'user'} → ${role}`, ipOf(c))
+    return c.redirect(withMsg('/admin/users', 'ok', `已将 ${target.email} 设为${role === 'admin' ? '管理员' : '普通用户'}`))
+  })
+
+  app.post('/admin/users/:id/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const id = toInt(c.req.param('id'))
+    const admin = c.get('user') as User
+    if (id === admin.id) return c.redirect(withMsg('/admin/users', 'err', '不能在后台注销自己的账号，请到个人中心操作'))
+    const target = await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<User>()
+    if (!target) return c.notFound()
+    if (target.status === 'deleted') return c.redirect(withMsg('/admin/users', 'err', '该账号已经注销过了'))
+    if (target.role === 'admin') {
+      const others =
+        (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND id != ? AND COALESCE(status, 'active') != 'deleted'").bind(id).first<{ n: number }>())?.n ?? 0
+      if (others === 0) return c.redirect(withMsg('/admin/users', 'err', '不能注销最后一位管理员'))
+    }
+    const anonEmail = `deleted-${target.id}@deleted.invalid`
+    const anonInvite = `DEL-${target.id}-${randomString('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 4)}`
+    await db
+      .prepare("UPDATE users SET email = ?, password_hash = '', nickname = '已注销用户', avatar = '', totp_enabled = 0, totp_secret = NULL, totp_recovery = NULL, invite_code = ?, status = 'deleted' WHERE id = ?")
+      .bind(anonEmail, anonInvite, id)
+      .run()
+    await db.prepare("UPDATE comments SET author_name = '已注销用户', author_email = '' WHERE user_id = ?").bind(id).run()
+    await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id).run()
+    await db.prepare('DELETE FROM auth_tokens WHERE user_id = ?').bind(id).run()
+    await db.prepare('DELETE FROM email_codes WHERE email = ?').bind(target.email.toLowerCase()).run()
+    await db.prepare('DELETE FROM stock_alerts WHERE email = ?').bind(target.email.toLowerCase()).run()
+    await db.prepare('DELETE FROM post_likes WHERE user_id = ?').bind(id).run()
+    await db.prepare('DELETE FROM post_favs WHERE user_id = ?').bind(id).run()
+    await audit(db, admin, 'user_delete', `user:${id}`, target.email, ipOf(c))
+    return c.redirect(withMsg('/admin/users', 'ok', `已注销 ${target.email}（邮箱、密码、昵称等已清除，订单与流水保留）`))
   })
 
   app.post('/admin/users/:id/points', async (c) => {
@@ -1848,6 +2176,13 @@ export function registerAdmin(app: Hono<AppEnv>): void {
                           <input type="hidden" name="back" value={here} />
                           <button class="btn btn-sm danger" type="submit">删除</button>
                         </form>
+                        {cm.status === 'approved' ? (
+                          <form method="post" action={`/admin/comments/${cm.id}/reply`} class="inline-form reply-form" data-confirm="发布这条回复？会立即在文章下公开展示，并邮件通知被回复的人。">
+                            <input type="hidden" name="back" value={here} />
+                            <input type="text" name="content" placeholder="以管理员身份回复…" aria-label={`回复 ${cm.author_name}`} required maxlength={1000} autocomplete="off" />
+                            <button class="btn btn-sm ghost" type="submit">回复</button>
+                          </form>
+                        ) : null}
                       </td>
                     </tr>
                   )
@@ -1879,12 +2214,53 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     else await db.prepare('UPDATE comments SET status = ? WHERE id = ?').bind(action === 'spam' ? 'spam' : 'approved', id).run()
     await bumpCacheVersion(db)
     await audit(db, c.get('user') as User, `comment_${action}`, `comment:${id}`, `post:${cm.post_id}`, ipOf(c))
-    const msg = action === 'delete' ? '评论已删除' : action === 'spam' ? '已标记为垃圾评论' : '评论已通过审核并展示'
+    if (action === 'approve') {
+      const full = await db
+        .prepare('SELECT id, post_id, parent_id, author_name, author_email, content FROM comments WHERE id = ?')
+        .bind(id)
+        .first<{ id: number; post_id: number; parent_id: number | null; author_name: string; author_email: string; content: string }>()
+      if (full) {
+        const settings = await getSettings(db)
+        const origin = settings.site_url || new URL(c.req.url).origin
+        await notifyCommentPublished(c.env, db, full, origin, ctxOf(c))
+      }
+    }
+    const msg = action === 'delete' ? '评论已删除' : action === 'spam' ? '已标记为垃圾评论' : '评论已通过审核并展示（已邮件通知评论者）'
     return c.redirect(withMsg(back, 'ok', msg))
   }
   app.post('/admin/comments/:id/approve', (c) => commentAction(c, 'approve'))
   app.post('/admin/comments/:id/spam', (c) => commentAction(c, 'spam'))
   app.post('/admin/comments/:id/delete', (c) => commentAction(c, 'delete'))
+
+  app.post('/admin/comments/:id/reply', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const admin = c.get('user') as User
+    const form = await c.req.parseBody()
+    const back = safeBack(str(form.back), '/admin/comments')
+    const id = toInt(c.req.param('id'))
+    const content = str(form.content).trim()
+    if (content.length < 2) return c.redirect(withMsg(back, 'err', '回复内容至少 2 个字'))
+    if (content.length > 1000) return c.redirect(withMsg(back, 'err', '回复内容不能超过 1000 字'))
+    const parent = await db.prepare("SELECT id, post_id, parent_id, status FROM comments WHERE id = ?").bind(id).first<{ id: number; post_id: number; parent_id: number | null; status: string }>()
+    if (!parent) return c.notFound()
+    if (parent.status !== 'approved') return c.redirect(withMsg(back, 'err', '只能回复已通过的评论，请先通过审核'))
+    const ipHash = (await sha256Hex(clientIp(c))).slice(0, 16)
+    const topId = parent.parent_id || parent.id
+    const name = admin.nickname || '站长'
+    const inserted = await db
+      .prepare("INSERT INTO comments (post_id, user_id, author_name, author_email, content, status, ip_hash, created_at, parent_id) VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, ?) RETURNING id")
+      .bind(parent.post_id, admin.id, name, admin.email || '', content, ipHash, nowIso(), topId)
+      .first<{ id: number }>()
+    await bumpCacheVersion(db)
+    await audit(db, admin, 'comment_reply', `comment:${id}`, `post:${parent.post_id}`, ipOf(c))
+    if (inserted) {
+      const settings = await getSettings(db)
+      const origin = settings.site_url || new URL(c.req.url).origin
+      await notifyCommentPublished(c.env, db, { id: inserted.id, post_id: parent.post_id, parent_id: topId, author_name: name, author_email: admin.email || '', content }, origin, ctxOf(c))
+    }
+    return c.redirect(withMsg(back, 'ok', '回复已发布并通知对方'))
+  })
 
   app.post('/admin/comments/bulk', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
@@ -2518,7 +2894,7 @@ export function registerAdmin(app: Hono<AppEnv>): void {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const form = await c.req.parseBody()
     const values: Record<string, string> = {}
-    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp', 'mail_from', 'notify_email', 'notify_webhook', 'smtp_host', 'smtp_user', 'smtp_port'])
+    const trimKeys = new Set(['site_name', 'site_subtitle', 'logo_mark', 'site_url', 'hero_badge', 'contact', 'footer_text', 'icp', 'mail_from', 'notify_email', 'notify_webhook', 'smtp_host', 'smtp_user', 'smtp_port', 'default_share_image'])
     const secretKeys = new Set(['mail_resend_key', 'smtp_pass'])
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
       if (!(key in form)) continue
@@ -2539,6 +2915,16 @@ export function registerAdmin(app: Hono<AppEnv>): void {
         v = v.trim()
       }
       values[key] = v
+    }
+    if (values.invite_daily_cap !== undefined) {
+      const cap = values.invite_daily_cap.trim()
+      if (cap !== '' && !/^\d{1,4}$/.test(cap)) {
+        return c.redirect(withMsg('/admin/settings', 'err', '邀请奖励每日上限需为 0–9999 的整数；本次未保存'))
+      }
+      values.invite_daily_cap = cap === '' ? '0' : String(Number.parseInt(cap, 10))
+    }
+    if (values.default_share_image && !/^https?:\/\//i.test(values.default_share_image)) {
+      return c.redirect(withMsg('/admin/settings', 'err', '默认社交分享图需填写 http(s):// 开头的完整图片地址；本次未保存'))
     }
     if (values.mail_resend_key && !/^re_[A-Za-z0-9_\-]+$/.test(values.mail_resend_key)) {
       return c.redirect(withMsg('/admin/settings', 'err', 'Resend API Key 一般以 re_ 开头，请检查是否粘贴完整；本次未保存'))
@@ -2616,6 +3002,9 @@ const SETTING_CHOICES: Record<string, string[]> = {
   code_register: ['0', '1'],
   code_login: ['0', '1'],
   forgot_mode: ['code', 'link'],
+  registration_open: ['0', '1'],
+  maintenance_mode: ['0', '1'],
+  shop_enabled: ['0', '1'],
 }
 
 interface SettingField {
@@ -2690,6 +3079,16 @@ const SETTING_GROUPS: SettingGroup[] = [
       { key: 'contact', label: '联系方式' },
       { key: 'icp', label: '备案号', placeholder: '可选' },
       { key: 'seo_keywords', label: 'SEO 关键词 / 描述', type: 'textarea', rows: 2 },
+      { key: 'default_share_image', label: '默认社交分享图', type: 'url', wide: true, placeholder: 'https://你的域名/img/og-default.png', hint: '文章或商品没有封面时，分享卡片（og:image / twitter:image）用这张图；建议 1200×630' },
+    ],
+  },
+  {
+    title: '全站开关',
+    desc: '不开站时用的几个总闸：维护模式只对管理员放行（后台、登录、MCP、静态资源仍可用），关闭商城后前台商城入口与下单全部暂停。',
+    fields: [
+      { key: 'maintenance_mode', label: '维护模式', type: 'select', options: [['0', '正常营业'], ['1', '维护中（仅管理员可访问）']], hint: '开启后普通访客看到 503 维护提示页，管理员登录后不受影响' },
+      { key: 'registration_open', label: '开放注册', type: 'select', options: [['1', '开放注册'], ['0', '暂停注册（老用户可正常登录）']] },
+      { key: 'shop_enabled', label: '积分商城', type: 'select', options: [['1', '开启'], ['0', '暂停营业（隐藏入口、停止兑换）']] },
     ],
   },
   {
@@ -2701,6 +3100,7 @@ const SETTING_GROUPS: SettingGroup[] = [
       { key: 'checkin_points', label: '每日签到积分' },
       { key: 'invite_reward', label: '邀请人奖励积分' },
       { key: 'invitee_reward', label: '被邀请人奖励积分' },
+      { key: 'invite_daily_cap', label: '邀请奖励每日上限', placeholder: '0', hint: '同一邀请人每天最多获得几份邀请奖励；0 表示不限（防止刷小号）' },
       { key: 'low_stock_threshold', label: '低库存提醒阈值', hint: '可售库存小于等于该值时邮件 / Webhook 提醒管理员' },
       { key: 'backup_keep_days', label: '数据库备份保留天数', hint: '1–90 天，每天北京时间 03:00 自动备份到 R2' },
     ],

@@ -19,6 +19,7 @@ import {
   str,
   toInt,
   truncate,
+  weakPasswordReason,
 } from '../lib/core'
 import { hashPassword, verifyPassword, createSession, destroySession, sessionToken, setSessionCookie, clearSessionCookie, tooManyLoginAttempts, recordLoginFailure, clearLoginFailures, originOk } from '../lib/auth'
 import { Layout, noticeFrom, withMsg } from '../lib/layout'
@@ -40,7 +41,10 @@ import {
   recordAttempt,
   clearAttempts,
   mailConfig,
+  notifyCommentPublished,
+  orderMailText,
   sendEmailCodeMail,
+  sendMail,
   sendMailNow,
   verifyEmailCode,
   verifyTurnstile,
@@ -62,6 +66,8 @@ const AUTH_ERRORS: Record<string, { msg: string; fields: Array<'email' | 'passwo
   token: { msg: '链接无效或已过期，请重新发起。', fields: [] },
   bad_code: { msg: '验证码不正确或已过期，请重新获取。', fields: [] },
   code_rate: { msg: '验证码发送过于频繁，请稍后再试。', fields: [] },
+  banned: { msg: '该账号已被封禁，如有疑问请联系站长。', fields: [] },
+  closed: { msg: '本站暂未开放注册，请稍后再来。', fields: [] },
 }
 
 /** 6 位邮箱验证码有效期（后台可设 5–30 分钟，默认 10）。 */
@@ -99,18 +105,18 @@ function pageOf(c: Context<AppEnv>): number {
   return Math.min(1000, Math.max(1, n))
 }
 
-function pagerHref(basePath: string, params: Record<string, string | undefined>, page: number): string {
+function pagerHref(basePath: string, params: Record<string, string | undefined>, page: number, param = 'page'): string {
   const sp = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) if (v) sp.set(k, v)
-  if (page > 1) sp.set('page', String(page))
+  if (page > 1) sp.set(param, String(page))
   const qs = sp.toString()
   return `${basePath}${qs ? `?${qs}` : ''}`
 }
 
-function Pager({ page, totalPages, basePath, params }: { page: number; totalPages: number; basePath: string; params?: Record<string, string | undefined> }) {
+function Pager({ page, totalPages, basePath, params, param }: { page: number; totalPages: number; basePath: string; params?: Record<string, string | undefined>; param?: string }) {
   if (totalPages <= 1) return null
-  const prev = page > 1 ? pagerHref(basePath, params || {}, page - 1) : ''
-  const next = page < totalPages ? pagerHref(basePath, params || {}, page + 1) : ''
+  const prev = page > 1 ? pagerHref(basePath, params || {}, page - 1, param) : ''
+  const next = page < totalPages ? pagerHref(basePath, params || {}, page + 1, param) : ''
   const pages: number[] = []
   for (let i = 1; i <= totalPages; i++) {
     if (i === 1 || i === totalPages || Math.abs(i - page) <= 2) pages.push(i)
@@ -125,7 +131,7 @@ function Pager({ page, totalPages, basePath, params }: { page: number; totalPage
             {n === page ? (
               <span class="btn btn-sm current" aria-current="page">{n}</span>
             ) : (
-              <a class="btn ghost btn-sm" href={pagerHref(basePath, params || {}, n)} aria-label={`第 ${n} 页`}>{n}</a>
+              <a class="btn ghost btn-sm" href={pagerHref(basePath, params || {}, n, param)} aria-label={`第 ${n} 页`}>{n}</a>
             )}
           </>
         ))}
@@ -640,12 +646,14 @@ export function registerPages(app: Hono<AppEnv>): void {
           `      <pubDate>${Number.isNaN(date.getTime()) ? new Date().toUTCString() : date.toUTCString()}</pubDate>`,
           p.category_name ? `      <category>${esc(p.category_name)}</category>` : '',
           `      <description>${esc(desc)}</description>`,
+          // 全文输出：在阅读器里可直接读完，无需跳转
+          `      <content:encoded><![CDATA[${renderMarkdown(p.content || '').replace(/\]\]>/g, ']]]]><![CDATA[>')}]]></content:encoded>`,
           '    </item>',
         ].filter(Boolean).join('\n')
       })
       .join('\n')
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/">
   <channel>
     <title>${esc(settings.site_name || '逆行者AI')}</title>
     <link>${esc(origin)}/</link>
@@ -677,6 +685,7 @@ ${items}
       url(`${origin}/blog`),
       url(`${origin}/shop`),
       url(`${origin}/tags`),
+      url(`${origin}/archive`),
       url(`${origin}/about`),
       url(`${origin}/shipping`),
       url(`${origin}/privacy`),
@@ -688,6 +697,27 @@ ${items}
     ].join('\n')
     const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${rows}\n</urlset>`
     return c.body(xml, 200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600' })
+  })
+
+  app.get('/manifest.json', async (c) => {
+    const settings = await getSettings(c.env.DB)
+    const siteName = settings.site_name || '逆行者AI'
+    const skin = normalizeSkin(settings.theme_skin)
+    const themeColor = skin === 'mist' ? '#edf1f2' : skin === 'sage' ? '#f4efe7' : skin === 'lilac' ? '#f2f0f8' : '#f3f0e8'
+    return c.json({
+      name: siteName,
+      short_name: siteName.slice(0, 12),
+      description: settings.site_subtitle || settings.hero_desc || '',
+      start_url: '/',
+      scope: '/',
+      display: 'standalone',
+      background_color: themeColor,
+      theme_color: themeColor,
+      icons: [
+        { src: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
+        { src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml' },
+      ],
+    }, 200, { 'cache-control': 'public, max-age=3600' })
   })
 
   app.get('/robots.txt', async (c) => {
@@ -758,6 +788,57 @@ ${items}
           <div class="tag-cloud">
             {tags.map(([t, n]) => (
               <a class="tag-chip" href={`/tag/${encodeURIComponent(t)}`}>#{t} <span class="count">{n}</span></a>
+            ))}
+          </div>
+        )}
+        <p class="muted small"><a href="/blog">← 返回博客</a></p>
+      </Layout>,
+    )
+  })
+
+  // ---------- Archive（按月归档） ----------
+  app.get('/archive', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const { results: rows } = await db
+      .prepare("SELECT title, slug, published_at, created_at FROM posts WHERE status = 'published' ORDER BY published_at DESC, id DESC LIMIT 500")
+      .all<{ title: string; slug: string; published_at: string | null; created_at: string }>()
+    const groups: Array<{ month: string; items: Array<{ title: string; slug: string; day: string }> }> = []
+    for (const r of rows ?? []) {
+      const day = fmtDate(r.published_at || r.created_at)
+      const month = day.slice(0, 7)
+      let g = groups[groups.length - 1]
+      if (!g || g.month !== month) {
+        g = { month, items: [] }
+        groups.push(g)
+      }
+      g.items.push({ title: r.title, slug: r.slug, day })
+    }
+    const total = (rows ?? []).length
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="文章归档" settings={settings} user={c.get('user')} active="blog" seo={{ path: '/archive', description: '按发布时间浏览全部文章' }}>
+        <div class="page-head">
+          <h1>文章归档</h1>
+          <p class="muted">按月份浏览全部 {total} 篇文章。</p>
+        </div>
+        {groups.length === 0 ? (
+          <p class="empty">还没有文章。</p>
+        ) : (
+          <div class="archive">
+            {groups.map((g) => (
+              <section class="archive-month">
+                <h2>
+                  {g.month.replace('-', ' 年 ')} 月 <span class="count">{g.items.length}</span>
+                </h2>
+                <ul class="archive-list">
+                  {g.items.map((it) => (
+                    <li>
+                      <span class="archive-day muted small">{it.day.slice(5)}</span>
+                      <a href={`/blog/${encodeURIComponent(it.slug)}`}>{it.title}</a>
+                    </li>
+                  ))}
+                </ul>
+              </section>
             ))}
           </div>
         )}
@@ -916,11 +997,25 @@ ${items}
     const related = relatedRows ?? []
 
     const commentsEnabled = settings.comments_enabled === '1'
-    type CommentRow = { id: number; author_name: string; content: string; created_at: string }
+    type CommentRow = { id: number; user_id: number | null; author_name: string; content: string; created_at: string; parent_id: number | null }
     const comments: CommentRow[] = commentsEnabled
-      ? ((await db.prepare("SELECT id, author_name, content, created_at FROM comments WHERE post_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 100").bind(post.id).all<CommentRow>()).results ?? [])
+      ? ((await db.prepare("SELECT id, user_id, author_name, content, created_at, parent_id FROM comments WHERE post_id = ? AND status = 'approved' ORDER BY id ASC LIMIT 200").bind(post.id).all<CommentRow>()).results ?? [])
       : []
     const commenter = c.get('user')
+    const commentMap = new Map(comments.map((cm) => [cm.id, cm] as const))
+    const topComments = comments.filter((cm) => !cm.parent_id || !commentMap.has(cm.parent_id)).reverse()
+    const repliesOf = (id: number) => comments.filter((cm) => cm.parent_id === id && cm.id !== id)
+    const replyToId = toInt(c.req.query('reply'), 0)
+    const replyTo = replyToId ? commentMap.get(replyToId) : undefined
+    // 文章点赞 / 收藏（登录用户）
+    const likeCount = (await db.prepare('SELECT COUNT(*) AS n FROM post_likes WHERE post_id = ?').bind(post.id).first<{ n: number }>())?.n ?? 0
+    let liked = false
+    let faved = false
+    if (commenter) {
+      liked = !!(await db.prepare('SELECT 1 AS x FROM post_likes WHERE user_id = ? AND post_id = ?').bind(commenter.id, post.id).first())
+      faved = !!(await db.prepare('SELECT 1 AS x FROM post_favs WHERE user_id = ? AND post_id = ?').bind(commenter.id, post.id).first())
+    }
+    const myPostPath = `/blog/${encodeURIComponent(post.slug)}`
 
     const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
     const postUrl = `${origin}/blog/${encodeURIComponent(post.slug)}`
@@ -1036,22 +1131,63 @@ ${items}
           </nav>
         ) : null}
 
+        {!isPreview ? (
+          <div class="post-actions">
+            <form method="post" action={`${myPostPath}/like`} class="inline-form">
+              <input type="hidden" name="next" value={myPostPath} />
+              <button class={`btn btn-sm ${liked ? '' : 'ghost'}`} type="submit">
+                {liked ? '♥ 已赞' : '♡ 点赞'} <span class="count">{likeCount}</span>
+              </button>
+            </form>
+            <form method="post" action={`${myPostPath}/fav`} class="inline-form">
+              <input type="hidden" name="next" value={myPostPath} />
+              <button class={`btn btn-sm ${faved ? '' : 'ghost'}`} type="submit">
+                {faved ? '★ 已收藏' : '☆ 收藏'}
+              </button>
+            </form>
+            {!commenter ? <span class="muted small">登录后可点赞、收藏，方便回头再看</span> : null}
+          </div>
+        ) : null}
+
         <section class="section comments" id="comments" aria-label="评论区">
           <div class="section-head">
             <h2>评论 <span class="count">{comments.length}</span></h2>
             <span class="muted small">先审后发，文明交流</span>
           </div>
-          {comments.length === 0 ? (
+          {topComments.length === 0 ? (
             <p class="empty">还没有评论，来说两句。</p>
           ) : (
             <ul class="comment-list">
-              {comments.map((cm) => (
+              {topComments.map((cm) => (
                 <li class="comment" id={`comment-${cm.id}`}>
                   <div class="comment-head">
                     <strong>{cm.author_name}</strong>
                     <span class="muted small">{fmtDateTime(cm.created_at)}</span>
                   </div>
                   <p class="comment-body">{cm.content}</p>
+                  {commentsEnabled && !isPreview ? (
+                    <a class="reply-link muted small" href={`${myPostPath}?reply=${cm.id}#comments`}>
+                      回复
+                    </a>
+                  ) : null}
+                  {repliesOf(cm.id).length > 0 ? (
+                    <ul class="comment-replies">
+                      {repliesOf(cm.id).map((rp) => (
+                        <li class="comment comment-reply" id={`comment-${rp.id}`}>
+                          <div class="comment-head">
+                            <strong>{rp.author_name}</strong>
+                            <span class="muted small">{fmtDateTime(rp.created_at)}</span>
+                          </div>
+                          <p class="comment-body">{rp.content}</p>
+                          {commentsEnabled && !isPreview ? (
+                            <a class="reply-link muted small" href={`${myPostPath}?reply=${cm.id}#comments`}>
+                              回复
+                            </a>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
                 </li>
               ))}
             </ul>
@@ -1061,7 +1197,7 @@ ${items}
           ) : isPreview ? (
             <p class="muted small">草稿预览模式下不能提交评论。</p>
           ) : (
-            <form method="post" action={`/blog/${encodeURIComponent(post.slug)}/comments#comments`} class="form card comment-form">
+            <form method="post" action={`${myPostPath}/comments#comments`} class="form card comment-form">
               {commenter ? (
                 <p class="muted small">以 <strong>{commenter.nickname || commenter.email.split('@')[0]}</strong> 的身份评论</p>
               ) : (
@@ -1070,6 +1206,13 @@ ${items}
                   <label>邮箱（可选，不公开）<input type="email" name="email" maxlength={120} placeholder="you@example.com" autocomplete="email" /></label>
                 </div>
               )}
+              {replyTo ? (
+                <p class="notice small">
+                  正在回复 <strong>{replyTo.author_name}</strong>：{truncate(replyTo.content, 40)}{' '}
+                  <a href={`${myPostPath}#comments`}>取消回复</a>
+                </p>
+              ) : null}
+              {replyTo ? <input type="hidden" name="parent" value={replyTo.id} /> : null}
               <label>评论内容
                 <textarea name="content" rows={4} required maxlength={1000} placeholder="说点什么…（最多 1000 字）" autocomplete="off" />
               </label>
@@ -1113,7 +1256,7 @@ ${items}
     const back = `/blog/${encodeURIComponent(slug)}`
     const settings = await getSettings(db)
     if (settings.comments_enabled !== '1') return c.redirect(withMsg(back, 'err', '评论已关闭'))
-    const post = await db.prepare("SELECT id FROM posts WHERE slug = ? AND status = 'published'").bind(slug).first<{ id: number }>()
+    const post = await db.prepare("SELECT id, title FROM posts WHERE slug = ? AND status = 'published'").bind(slug).first<{ id: number; title: string }>()
     if (!post) return c.notFound()
     const form = await c.req.parseBody()
     // Honeypot: bots fill every field; pretend success but drop it.
@@ -1128,24 +1271,86 @@ ${items}
     if (!name) return c.redirect(withMsg(back, 'err', '请填写昵称') + '#comments')
     if (content.length < 2) return c.redirect(withMsg(back, 'err', '评论内容至少 2 个字') + '#comments')
     if (content.length > 1000) return c.redirect(withMsg(back, 'err', '评论内容不能超过 1000 字') + '#comments')
+    const parentRaw = toInt(form.parent, 0)
+    let parentId: number | null = null
+    let parentLabel = ''
+    if (parentRaw > 0) {
+      const parent = await db
+        .prepare("SELECT id, author_name FROM comments WHERE id = ? AND post_id = ? AND status = 'approved'")
+        .bind(parentRaw, post.id)
+        .first<{ id: number; author_name: string }>()
+      if (parent) {
+        parentId = parent.id
+        parentLabel = parent.author_name
+      }
+    }
     const status = settings.comments_auto_approve === '1' ? 'approved' : 'pending'
     const ipHash = (await sha256Hex(ip)).slice(0, 16)
-    await db
-      .prepare('INSERT INTO comments (post_id, user_id, author_name, author_email, content, status, ip_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(post.id, user?.id ?? null, name, email, content, status, ipHash, nowIso())
-      .run()
+    const inserted = await db
+      .prepare('INSERT INTO comments (post_id, user_id, author_name, author_email, content, status, ip_hash, created_at, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+      .bind(post.id, user?.id ?? null, name, email, content, status, ipHash, nowIso(), parentId)
+      .first<{ id: number }>()
     await recordAttempt(db, key)
     await bumpCacheVersion(db)
-    return c.redirect(withMsg(back, 'ok', status === 'approved' ? '评论已发布' : '评论已提交，审核后展示') + '#comments')
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    if (inserted && status === 'approved') {
+      await notifyCommentPublished(c.env, db, { id: inserted.id, post_id: post.id, parent_id: parentId, author_name: name, author_email: email, content }, origin, waitCtx(c))
+    }
+    if (status === 'pending') {
+      await notifyAdmin(c.env, `[新评论待审核] ${name}`, `「${name}」在《${post.title || slug}》发表了一条评论${parentLabel ? `（回复 ${parentLabel}）` : ''}：\n\n${content}\n\n审核：${origin}/admin/comments`, waitCtx(c))
+    }
+    return c.redirect(withMsg(back, 'ok', status === 'approved' ? (parentId ? `回复 ${parentLabel} 已发布` : '评论已发布') : '评论已提交，审核通过后会邮件通知你') + '#comments')
   })
+
+  // 文章点赞 / 收藏（登录用户，toggle）
+  const postToggle = (table: 'post_likes' | 'post_favs', label: string) => async (c: Context<AppEnv>) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const slug = c.req.param('slug') || ''
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent(`/blog/${slug}`)}`)
+    const db = c.env.DB
+    const post = await db.prepare("SELECT id FROM posts WHERE slug = ? AND status = 'published'").bind(slug).first<{ id: number }>()
+    if (!post) return c.notFound()
+    const form = await c.req.parseBody()
+    const next = safeNext(str(form.next)) || `/blog/${encodeURIComponent(slug)}`
+    const existing = await db.prepare(`SELECT 1 AS x FROM ${table} WHERE user_id = ? AND post_id = ?`).bind(user.id, post.id).first()
+    if (existing) {
+      await db.prepare(`DELETE FROM ${table} WHERE user_id = ? AND post_id = ?`).bind(user.id, post.id).run()
+      return c.redirect(withMsg(next, 'ok', `已取消${label}`))
+    }
+    await db.prepare(`INSERT OR IGNORE INTO ${table} (user_id, post_id, created_at) VALUES (?, ?, ?)`).bind(user.id, post.id, nowIso()).run()
+    await bumpCacheVersion(db)
+    return c.redirect(withMsg(next, 'ok', label === '收藏' ? '已收藏，可在个人中心「我的收藏」查看' : `已${label}`))
+  }
+  app.post('/blog/:slug/like', postToggle('post_likes', '点赞'))
+  app.post('/blog/:slug/fav', postToggle('post_favs', '收藏'))
 
   // ---------- Shop ----------
   const SHOP_PAGE_SIZE = 12
   app.get('/shop', async (c) => {
     const db = c.env.DB
     const settings = await getSettings(db)
+    const user = c.get('user')
+    if (settings.shop_enabled !== '1' && !(user && user.role === 'admin')) {
+      return c.html(
+        <Layout nonce={c.get('nonce')} title="商城暂停营业" settings={settings} user={null} active="shop">
+          <div class="auth-box">
+            <h1>商城暂停营业</h1>
+            <p class="muted">积分商城暂时停止兑换，已兑换的订单仍可在「个人中心」查看。请稍后再来。</p>
+            <p class="muted small"><a href="/">← 返回首页</a></p>
+          </div>
+        </Layout>,
+        200,
+      )
+    }
     const cat = str(c.req.query('cat')).trim().slice(0, 40)
     const sort = str(c.req.query('sort')).trim()
+    const q = str(c.req.query('q')).trim().slice(0, 60)
+    const minRaw = str(c.req.query('min')).trim()
+    const maxRaw = str(c.req.query('max')).trim()
+    const minP = /^\d{1,9}$/.test(minRaw) ? Number.parseInt(minRaw, 10) : null
+    const maxP = /^\d{1,9}$/.test(maxRaw) ? Number.parseInt(maxRaw, 10) : null
+    const affordOnly = c.req.query('afford') === '1'
     const page = pageOf(c)
     const orderBy =
       sort === 'price_asc'
@@ -1155,8 +1360,30 @@ ${items}
           : sort === 'old'
             ? 'id ASC'
             : 'sort DESC, id DESC'
-    const where = cat ? "status = 'active' AND category = ?" : "status = 'active'"
-    const binds: string[] = cat ? [cat] : []
+    const conds: string[] = ["status = 'active'"]
+    const binds: Array<string | number> = []
+    if (cat) {
+      conds.push('category = ?')
+      binds.push(cat)
+    }
+    if (q) {
+      conds.push("(title LIKE ? OR summary LIKE ? OR description LIKE ?)")
+      const like = `%${q.replace(/[%_]/g, ' ')}%`
+      binds.push(like, like, like)
+    }
+    if (minP !== null) {
+      conds.push('price_points >= ?')
+      binds.push(minP)
+    }
+    if (maxP !== null) {
+      conds.push('price_points <= ?')
+      binds.push(maxP)
+    }
+    if (affordOnly && user) {
+      conds.push("price_points <= ? AND (CASE WHEN delivery_type = 'card' THEN stock > 0 ELSE (stock = -1 OR stock > 0) END)")
+      binds.push(user.points)
+    }
+    const where = conds.join(' AND ')
     const total = (await db.prepare(`SELECT COUNT(*) AS n FROM products WHERE ${where}`).bind(...binds).first<{ n: number }>())?.n ?? 0
     const totalPages = Math.max(1, Math.ceil(total / SHOP_PAGE_SIZE))
     const safePage = Math.min(page, totalPages)
@@ -1167,22 +1394,43 @@ ${items}
     const { results: catRows } = await db
       .prepare("SELECT category, COUNT(*) AS n FROM products WHERE status = 'active' AND category IS NOT NULL AND category != '' GROUP BY category ORDER BY category")
       .all<{ category: string; n: number }>()
-    const cats = catRows ?? []
+    let managedCats: string[] = []
+    try {
+      const r = await db.prepare('SELECT name FROM product_categories ORDER BY sort DESC, id ASC').all<{ name: string }>()
+      managedCats = (r.results ?? []).map((x) => x.name)
+    } catch {
+      managedCats = []
+    }
+    const countMap = new Map((catRows ?? []).map((x) => [x.category, x.n] as const))
+    const catNames: string[] = []
+    for (const name of managedCats) if (!catNames.includes(name)) catNames.push(name)
+    for (const row of catRows ?? []) if (!catNames.includes(row.category)) catNames.push(row.category)
+    const cats = catNames.map((name) => ({ category: name, n: countMap.get(name) ?? 0 }))
     const activeTotal = (await db.prepare("SELECT COUNT(*) AS n FROM products WHERE status = 'active'").first<{ n: number }>())?.n ?? 0
-    const link = (nextCat: string, nextSort: string) => {
+    const link = (nextCat: string, nextSort: string, extra?: Record<string, string | undefined>) => {
       const sp = new URLSearchParams()
       if (nextCat) sp.set('cat', nextCat)
       if (nextSort) sp.set('sort', nextSort)
+      if (q) sp.set('q', q)
+      if (minP !== null) sp.set('min', String(minP))
+      if (maxP !== null) sp.set('max', String(maxP))
+      if (affordOnly) sp.set('afford', '1')
+      for (const [k, v] of Object.entries(extra || {})) {
+        if (v) sp.set(k, v)
+        else sp.delete(k)
+      }
       const qs = sp.toString()
       return `/shop${qs ? `?${qs}` : ''}`
     }
-    const seoPath = cat ? link(cat, '') : '/shop'
+    const seoPath = cat ? `/shop?cat=${encodeURIComponent(cat)}` : '/shop'
+    const filtered = !!(q || minP !== null || maxP !== null || affordOnly)
     return c.html(
-      <Layout nonce={c.get('nonce')} title={cat ? `${cat} · 积分商城` : '积分商城'} settings={settings} user={c.get('user')} active="shop" seo={{ path: seoPath, description: settings.shop_intro }}>
+      <Layout nonce={c.get('nonce')} title={cat ? `${cat} · 积分商城` : '积分商城'} settings={settings} user={user} active="shop" seo={{ path: seoPath, description: settings.shop_intro }}>
         <div class="page-head">
           <h1>积分商城</h1>
           <p class="muted">{settings.shop_intro}</p>
         </div>
+        {settings.shop_enabled !== '1' ? <p class="notice err">商城已暂停营业，当前仅管理员可见。</p> : null}
         {cats.length > 0 ? (
           <div class="cat-bar">
             <a class={`cat-chip ${!cat ? 'active' : ''}`} href={link('', sort)} aria-current={!cat ? 'page' : undefined}>
@@ -1195,22 +1443,44 @@ ${items}
             ))}
           </div>
         ) : null}
+        <form method="get" action="/shop" class="shop-filter" role="search">
+          {cat ? <input type="hidden" name="cat" value={cat} /> : null}
+          <label class="sr-only" for="shop-q">搜索商品</label>
+          <input id="shop-q" type="search" name="q" value={q} placeholder="搜索商品名称或说明…" maxlength={60} />
+          <label class="sr-only" for="shop-min">最低积分</label>
+          <input id="shop-min" type="number" name="min" min="0" value={minP !== null ? String(minP) : ''} placeholder="最低积分" inputmode="numeric" />
+          <span class="muted" aria-hidden="true">—</span>
+          <label class="sr-only" for="shop-max">最高积分</label>
+          <input id="shop-max" type="number" name="max" min="0" value={maxP !== null ? String(maxP) : ''} placeholder="最高积分" inputmode="numeric" />
+          <label class="check-label">
+            <input type="checkbox" name="afford" value="1" checked={affordOnly} disabled={!user} /> 只看我能兑的
+          </label>
+          <label class="sr-only" for="shop-sort">排序方式</label>
+          <select id="shop-sort" name="sort" class="select-sm">
+            <option value="new" selected={!sort || sort === 'new'}>默认排序</option>
+            <option value="price_asc" selected={sort === 'price_asc'}>积分从低到高</option>
+            <option value="price_desc" selected={sort === 'price_desc'}>积分从高到低</option>
+            <option value="old" selected={sort === 'old'}>最早上架</option>
+          </select>
+          <button class="btn btn-sm ghost" type="submit">筛选</button>
+          {filtered ? (
+            <a class="btn btn-sm ghost" href="/shop">
+              清空条件
+            </a>
+          ) : null}
+        </form>
         <div class="list-tools">
-          <span class="muted small">共 {total} 件商品{cat ? ` · 分类「${cat}」` : ''}</span>
-          <form method="get" action="/shop" class="sort-form">
-            {cat ? <input type="hidden" name="cat" value={cat} /> : null}
-            <label class="sr-only" for="shop-sort">排序方式</label>
-            <select id="shop-sort" name="sort" class="select-sm">
-              <option value="" selected={!sort || sort === 'new'}>默认排序</option>
-              <option value="price_asc" selected={sort === 'price_asc'}>积分从低到高</option>
-              <option value="price_desc" selected={sort === 'price_desc'}>积分从高到低</option>
-              <option value="old" selected={sort === 'old'}>最早上架</option>
-            </select>
-            <button class="btn btn-sm ghost" type="submit">排序</button>
-          </form>
+          <span class="muted small">
+            共 {total} 件商品{cat ? ` · 分类「${cat}」` : ''}{q ? ` · 搜索「${q}」` : ''}
+            {affordOnly && !user ? ' · 登录后可按积分筛选' : ''}
+          </span>
         </div>
         {products.length === 0 ? (
-          <p class="empty">商城正在上新，暂时还没有可兑换的商品。可以先<a href="/me">用兑换码攒点积分</a>，等商品上架直接来换。</p>
+          filtered ? (
+            <p class="empty">没有符合条件的商品，换一组筛选条件试试。</p>
+          ) : (
+            <p class="empty">商城正在上新，暂时还没有可兑换的商品。可以先<a href="/me">用兑换码攒点积分</a>，等商品上架直接来换。</p>
+          )
         ) : (
           <>
             <div class="product-grid">
@@ -1218,7 +1488,7 @@ ${items}
                 <ProductCard product={p} />
               ))}
             </div>
-            <Pager page={safePage} totalPages={totalPages} basePath="/shop" params={{ cat, sort: sort || undefined }} />
+            <Pager page={safePage} totalPages={totalPages} basePath="/shop" params={{ cat, sort: sort || undefined, q: q || undefined, min: minP !== null ? String(minP) : undefined, max: maxP !== null ? String(maxP) : undefined, afford: affordOnly ? '1' : undefined }} />
           </>
         )}
       </Layout>,
@@ -1234,7 +1504,59 @@ ${items}
       .bind(c.req.param('slug'))
       .first<Product>()
     if (!product) return c.notFound()
+    if (settings.shop_enabled !== '1' && !(user && user.role === 'admin')) {
+      return c.html(
+        <Layout nonce={c.get('nonce')} title="商城暂停营业" settings={settings} user={null} active="shop">
+          <div class="auth-box">
+            <h1>商城暂停营业</h1>
+            <p class="muted">积分商城暂时停止兑换，已兑换的订单仍可在「个人中心」查看。请稍后再来。</p>
+            <p class="muted small"><a href="/">← 返回首页</a></p>
+          </div>
+        </Layout>,
+        200,
+      )
+    }
     const soldOut = product.delivery_type === 'card' ? product.stock <= 0 : product.stock !== -1 && product.stock <= 0
+    const lowThreshold = Math.max(0, Number.parseInt(settings.low_stock_threshold || '3', 10) || 0)
+    const lowStock = !soldOut && product.stock > 0 && lowThreshold > 0 && product.stock <= lowThreshold
+    const { results: relatedRows } = await db
+      .prepare("SELECT * FROM products WHERE status = 'active' AND id != ? AND category = ? AND category != '' ORDER BY sort DESC, id DESC LIMIT 3")
+      .bind(product.id, product.category || '')
+      .all<Product>()
+    const relatedProducts = relatedRows ?? []
+    const origin = (settings.site_url || c.env.SITE_URL || new URL(c.req.url).origin).replace(/\/+$/, '')
+    const productUrl = `${origin}/shop/${encodeURIComponent(product.slug)}`
+    const absCover = product.cover ? (/^https?:\/\//.test(product.cover) ? product.cover : `${origin}${product.cover}`) : ''
+    const productJsonLd = JSON.stringify({
+      '@context': 'https://schema.org',
+      '@graph': [
+        {
+          '@type': 'Product',
+          name: product.title,
+          description: product.summary || truncate(plainText(product.description || ''), 160),
+          image: absCover ? [absCover] : undefined,
+          category: product.category || undefined,
+          sku: `P-${product.id}`,
+          offers: {
+            '@type': 'Offer',
+            url: productUrl,
+            price: product.price_points,
+            priceCurrency: 'POINTS',
+            availability: soldOut ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock',
+            seller: { '@type': 'Organization', name: settings.site_name || '逆行者AI' },
+          },
+        },
+        {
+          '@type': 'BreadcrumbList',
+          itemListElement: [
+            { '@type': 'ListItem', position: 1, name: '首页', item: `${origin}/` },
+            { '@type': 'ListItem', position: 2, name: '积分商城', item: `${origin}/shop` },
+            ...(product.category ? [{ '@type': 'ListItem', position: 3, name: product.category, item: `${origin}/shop?cat=${encodeURIComponent(product.category)}` }] : []),
+            { '@type': 'ListItem', position: product.category ? 4 : 3, name: product.title, item: productUrl },
+          ],
+        },
+      ],
+    })
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const descHtml = renderMarkdown(product.description || '')
     const couponPrefill = str(c.req.query('coupon')).trim().slice(0, 40)
@@ -1257,8 +1579,21 @@ ${items}
     const canBuy = !!user && !soldOut && !limitReached
     const btnText = soldOut ? '暂时售罄' : limitReached ? '已达限购上限' : `用 ${payable} 积分兑换`
     return c.html(
-      <Layout nonce={c.get('nonce')} title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined }}>
-        <a class="back" href="/shop">← 返回商城</a>
+      <Layout nonce={c.get('nonce')} title={product.title} settings={settings} user={user} active="shop" ok={ok} err={err} seo={{ path: `/shop/${encodeURIComponent(product.slug)}`, description: product.summary || truncate(plainText(product.description || ''), 120), image: product.cover || undefined, jsonLd: productJsonLd }}>
+        <nav class="crumbs" aria-label="面包屑导航">
+          <a href="/">首页</a>
+          <span aria-hidden="true">/</span>
+          <a href="/shop">积分商城</a>
+          {product.category ? (
+            <>
+              <span aria-hidden="true">/</span>
+              <a href={`/shop?cat=${encodeURIComponent(product.category)}`}>{product.category}</a>
+            </>
+          ) : null}
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{product.title}</span>
+        </nav>
+        {settings.shop_enabled !== '1' ? <p class="notice err">商城已暂停营业，当前仅管理员可见，用户无法下单。</p> : null}
         <div class="detail-grid">
           <div class="detail-cover">
             {product.cover ? (
@@ -1275,6 +1610,7 @@ ${items}
               <span class="unit">积分</span>
               <span class={`badge ${soldOut ? 'bad' : 'ok'}`}>{soldOut ? '已售罄' : `库存 ${product.stock === -1 ? '充足' : product.stock}`}</span>
             </div>
+            {lowStock ? <p class="notice warn small">库存紧张，仅剩 {product.stock} 件，兑完即止。</p> : null}
             {product.category ? <p class="muted small">分类：<a href={`/shop?cat=${encodeURIComponent(product.category)}`}>{product.category}</a></p> : null}
             <div id="coupon-preview" aria-live="polite">
               {couponCheck ? (
@@ -1343,7 +1679,23 @@ ${items}
         <section class="section">
           <h2>商品说明</h2>
           <div class="prose" dangerouslySetInnerHTML={{ __html: descHtml || '<p class="muted">暂无说明</p>' }} />
+          <div class="share-row">
+            <span class="muted small">分享这件商品：</span>
+            <button type="button" class="btn btn-sm ghost copy-btn" data-copy={productUrl}>
+              复制链接
+            </button>
+          </div>
         </section>
+        {relatedProducts.length > 0 ? (
+          <section class="section">
+            <h2>相关商品</h2>
+            <div class="product-grid">
+              {relatedProducts.map((p) => (
+                <ProductCard product={p} />
+              ))}
+            </div>
+          </section>
+        ) : null}
       </Layout>,
     )
   })
@@ -1351,8 +1703,10 @@ ${items}
   app.post('/shop/:slug/alert', async (c) => {
     if (!originOk(c)) return c.text('Forbidden', 403)
     const db = c.env.DB
+    const settings = await getSettings(db)
     const slug = c.req.param('slug')
     const back = `/shop/${encodeURIComponent(slug)}`
+    if (settings.shop_enabled !== '1') return c.redirect(withMsg('/shop', 'err', '商城暂停营业中，暂时无法订阅到货提醒'))
     const product = await db.prepare("SELECT id FROM products WHERE slug = ? AND status = 'active'").bind(slug).first<{ id: number }>()
     if (!product) return c.redirect(withMsg('/shop', 'err', '商品不存在或已下架'))
     const form = await c.req.parseBody()
@@ -1361,9 +1715,69 @@ ${items}
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg(back, 'err', '邮箱格式不正确，请检查后重试'))
     const ip = clientIp(c)
     if (await overLimit(db, `alert:${ip}`, 8, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
-    const res = await db.prepare('INSERT OR IGNORE INTO stock_alerts (product_id, email, created_at) VALUES (?, ?, ?)').bind(product.id, email, nowIso()).run()
+    const token = randomString('abcdefghjkmnpqrstuvwxyz23456789', 24)
+    const res = await db.prepare('INSERT OR IGNORE INTO stock_alerts (product_id, email, created_at, unsub_token) VALUES (?, ?, ?, ?)').bind(product.id, email, nowIso(), token).run()
     await recordAttempt(db, `alert:${ip}`)
-    return c.redirect(withMsg(back, 'ok', (res.meta.changes ?? 0) === 1 ? '已订阅到货提醒，补货后会发邮件通知你' : '你已经订阅过这件商品的到货提醒了'))
+    if ((res.meta.changes ?? 0) === 1) return c.redirect(withMsg(back, 'ok', '已订阅到货提醒，补货后会发邮件通知你（邮件底部可一键退订）'))
+    // 之前订阅过但还没有退订 token 的，顺手补上
+    const row = await db.prepare('SELECT id, unsub_token FROM stock_alerts WHERE product_id = ? AND email = ?').bind(product.id, email).first<{ id: number; unsub_token: string }>()
+    if (row && !row.unsub_token) await db.prepare('UPDATE stock_alerts SET unsub_token = ? WHERE id = ?').bind(token, row.id).run()
+    return c.redirect(withMsg(back, 'ok', '你已经订阅过这件商品的到货提醒了'))
+  })
+
+  // 到货提醒退订：邮件里的链接先打开确认页（防止邮箱安全扫描器预取链接误退订），提交后再删除订阅
+  app.get('/shop/alerts/unsubscribe', async (c) => {
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const token = str(c.req.query('token')).trim().slice(0, 64)
+    const row = token
+      ? await db
+          .prepare('SELECT a.id, a.email, a.product_id, p.title FROM stock_alerts a LEFT JOIN products p ON p.id = a.product_id WHERE a.unsub_token = ?')
+          .bind(token)
+          .first<{ id: number; email: string; product_id: number; title: string | null }>()
+      : null
+    const done = c.req.query('done') === '1'
+    if (!row) {
+      return c.html(
+        <Layout nonce={c.get('nonce')} title="退订到货提醒" settings={settings} user={c.get('user')}>
+          <div class="auth-box">
+            <h1>退订链接无效</h1>
+            <p class="muted">{done ? '该邮箱已退订这件商品的到货提醒。' : '这个退订链接不存在或已经使用过，可能已经退订成功。'}</p>
+            <p class="muted small"><a href="/shop">← 返回积分商城</a></p>
+          </div>
+        </Layout>,
+        200,
+      )
+    }
+    return c.html(
+      <Layout nonce={c.get('nonce')} title="退订到货提醒" settings={settings} user={c.get('user')}>
+        <div class="auth-box">
+          <h1>退订到货提醒</h1>
+          <p class="muted">
+            确定不再接收「{row.title || `商品 #${row.product_id}`}」的补货邮件吗？退订后将不再向 <strong>{maskEmail(row.email)}</strong> 发送这件商品的到货提醒。
+          </p>
+          <form method="post" action="/shop/alerts/unsubscribe" class="form">
+            <input type="hidden" name="token" value={token} />
+            <button class="btn" type="submit">确认退订</button>
+          </form>
+          <p class="muted small"><a href="/shop">暂不退订，返回商城</a></p>
+        </div>
+      </Layout>,
+    )
+  })
+
+  app.post('/shop/alerts/unsubscribe', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const token = str(form.token).trim().slice(0, 64)
+    if (!token) return c.redirect('/shop')
+    const row = await db.prepare('SELECT id, email, product_id FROM stock_alerts WHERE unsub_token = ?').bind(token).first<{ id: number; email: string; product_id: number }>()
+    if (row) {
+      await db.prepare('DELETE FROM stock_alerts WHERE id = ?').bind(row.id).run()
+      await audit(db, null, 'alert_unsubscribe', `product:${row.product_id}`, maskEmail(row.email), clientIp(c))
+    }
+    return c.redirect(`/shop/alerts/unsubscribe?token=${encodeURIComponent(token)}&done=1`)
   })
 
   app.post('/shop/:slug/buy', async (c) => {
@@ -1373,6 +1787,8 @@ ${items}
     if (!originOk(c)) return c.text('Forbidden', 403)
     if (!user) return c.redirect(`/login?next=${encodeURIComponent(back)}`)
     const db = c.env.DB
+    const shopSettings = await getSettings(db)
+    if (shopSettings.shop_enabled !== '1') return c.redirect(withMsg('/shop', 'err', '商城暂停营业中，暂时无法兑换'))
     const form = await c.req.parseBody()
     const coupon = str(form.coupon).trim().slice(0, 40)
     const redirectBack = (key: 'ok' | 'err', msg: string) =>
@@ -1399,6 +1815,19 @@ ${items}
     await audit(db, user, 'shop_buy', result.orderNo, detail, ip)
     const ctx = waitCtx(c)
     await notifyAdmin(c.env, `[新订单] ${product.title}`, `用户 ${user.email} 兑换了「${product.title}」，订单号 ${result.orderNo}，${detail}。`, ctx)
+    // 给买家发一份订单确认邮件（含订单号与交付内容；发信失败不影响下单）
+    try {
+      const cfg = await mailConfig(c.env)
+      if (cfg.ready && user.email) {
+        const orderRow = await db.prepare('SELECT * FROM orders WHERE order_no = ?').bind(result.orderNo).first<Order>()
+        if (orderRow) {
+          const mail = orderMailText(orderRow, settings.site_name || '逆行者AI', new URL(c.req.url).origin)
+          void sendMail(c.env, user.email, mail.subject, mail.text, ctx, cfg)
+        }
+      }
+    } catch {
+      // ignore
+    }
     try {
       const freshProduct = await db.prepare('SELECT stock FROM products WHERE id = ?').bind(product.id).first<{ stock: number }>()
       const stock = freshProduct?.stock ?? product.stock
@@ -1425,6 +1854,20 @@ ${items}
     const inviteeReward = Math.max(0, Number.parseInt(settings.invitee_reward || '0', 10) || 0)
     const codeOn = settings.code_register === '1' && cfg.ready
     const ttl = codeTtl(settings)
+    if (settings.registration_open !== '1') {
+      return c.html(
+        <Layout nonce={c.get('nonce')} title="暂停注册" settings={settings} user={null} active="register">
+          <div class="auth-box">
+            <h1>暂停注册</h1>
+            <p class="muted">本站目前暂停新用户注册，已有账号仍可正常登录。给你带来不便，敬请谅解。</p>
+            <p class="muted small">
+              已有账号？<a href={`/login?next=${encodeURIComponent(next)}`}>去登录</a>
+            </p>
+          </div>
+        </Layout>,
+        200,
+      )
+    }
     return c.html(
       <Layout nonce={c.get('nonce')} title="注册" settings={settings} user={null} active="register" ok={ok} err={err}>
         <div class="auth-box">
@@ -1479,6 +1922,7 @@ ${items}
     const refRaw = (str(form.ref).trim() || str(c.req.query('ref')).trim()).toUpperCase().slice(0, 12)
     const back = `/register?next=${encodeURIComponent(next)}${refRaw ? `&ref=${encodeURIComponent(refRaw)}` : ''}${email ? `&email=${encodeURIComponent(email)}` : ''}`
     const ip = clientIp(c)
+    if (settings.registration_open !== '1') return c.redirect(withMsg(back, 'err', 'closed'))
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg(back, 'err', 'bad_email'))
     if (settings.code_register !== '1') return c.redirect(withMsg(back, 'err', '当前未开启注册邮箱验证，直接填写信息注册即可。'))
     const cfg = await mailConfig(c.env)
@@ -1511,14 +1955,16 @@ ${items}
     const next = safeNext(str(form.next))
     const back = `/register?next=${encodeURIComponent(next)}${refRaw ? `&ref=${encodeURIComponent(refRaw)}` : ''}`
     const ip = clientIp(c)
+    if (settings.registration_open !== '1') return c.redirect(withMsg(back, 'err', 'closed'))
     if (await overLimit(db, `register:${ip}`, 8, 10 * 60 * 1000)) return c.redirect(withMsg(back, 'err', '操作过于频繁，请稍后再试。'))
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
       await recordAttempt(db, `register:${ip}`)
       return c.redirect(withMsg(back, 'err', 'bad_email'))
     }
-    if (password.length < 8) {
+    const weak = weakPasswordReason(password)
+    if (weak) {
       await recordAttempt(db, `register:${ip}`)
-      return c.redirect(withMsg(back, 'err', 'weak_password'))
+      return c.redirect(withMsg(back, 'err', weak))
     }
     if (!(await verifyTurnstile(c.env, str(form['cf-turnstile-response']), ip))) {
       await recordAttempt(db, `register:${ip}`)
@@ -1563,12 +2009,25 @@ ${items}
           .run()
       }
       if (inviterReward > 0) {
-        await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(inviterReward, inviter.id).run()
-        const freshInviter = await db.prepare('SELECT points FROM users WHERE id = ?').bind(inviter.id).first<{ points: number }>()
-        await db
-          .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'invite', ?, ?, ?)")
-          .bind(inviter.id, inviterReward, freshInviter?.points ?? 0, String(created.id), `邀请好友 ${email} 注册奖励`, now)
-          .run()
+        let rewardThisTime = inviterReward
+        const dailyCap = Math.max(0, Number.parseInt(settings.invite_daily_cap || '0', 10) || 0)
+        if (dailyCap > 0) {
+          const dayStart = new Date(`${bjDay()}T00:00:00+08:00`).toISOString()
+          const got =
+            (await db
+              .prepare("SELECT COUNT(*) AS n FROM point_logs WHERE user_id = ? AND type = 'invite' AND note LIKE '邀请好友%' AND created_at >= ?")
+              .bind(inviter.id, dayStart)
+              .first<{ n: number }>())?.n ?? 0
+          if (got >= dailyCap) rewardThisTime = 0
+        }
+        if (rewardThisTime > 0) {
+          await db.prepare('UPDATE users SET points = points + ? WHERE id = ?').bind(rewardThisTime, inviter.id).run()
+          const freshInviter = await db.prepare('SELECT points FROM users WHERE id = ?').bind(inviter.id).first<{ points: number }>()
+          await db
+            .prepare("INSERT INTO point_logs (user_id, delta, balance_after, type, ref, note, created_at) VALUES (?, ?, ?, 'invite', ?, ?, ?)")
+            .bind(inviter.id, rewardThisTime, freshInviter?.points ?? 0, String(created.id), `邀请好友 ${email} 注册奖励`, now)
+            .run()
+        }
       }
     }
     await recordAttempt(db, `register:${ip}`)
@@ -1625,6 +2084,10 @@ ${items}
     if (!user || !(await verifyPassword(password, user.password_hash))) {
       await recordLoginFailure(db, attemptKey)
       return c.redirect(withMsg(back, 'err', 'credentials'))
+    }
+    if (user.status === 'banned') {
+      await audit(db, user, 'login_blocked', `user:${user.id}`, '账号已封禁', ip)
+      return c.redirect(withMsg(back, 'err', 'banned'))
     }
     await clearLoginFailures(db, attemptKey)
     const settings = await getSettings(db)
@@ -2022,7 +2485,8 @@ ${items}
     const password = str(form.password)
     const confirm = str(form.confirm)
     const back = `/reset?token=${encodeURIComponent(token)}`
-    if (password.length < 8) return c.redirect(withMsg(back, 'err', 'weak_password'))
+    const weakReset = weakPasswordReason(password)
+    if (weakReset) return c.redirect(withMsg(back, 'err', weakReset))
     if (confirm && confirm !== password) return c.redirect(withMsg(back, 'err', '两次输入的密码不一致'))
     const row = token ? await peekAuthTokenAny(db, ['reset', 'reset_link'], token) : null
     if (!row) return c.redirect(withMsg('/reset', 'err', 'token'))
@@ -2046,14 +2510,23 @@ ${items}
     const { ok, err } = noticeFrom((k) => c.req.query(k))
     const today = bjDay()
     const checkinPoints = Math.max(0, Number.parseInt(settings.checkin_points || '0', 10) || 0)
-    const { results: orders } = await db
-      .prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 50')
-      .bind(user.id)
-      .all<Order>()
+    const ORDER_PAGE = 10
+    const orderPage = pageOf(c)
     const totalOrders = (await db.prepare('SELECT COUNT(*) AS n FROM orders WHERE user_id = ?').bind(user.id).first<{ n: number }>())?.n ?? 0
+    const orderPages = Math.max(1, Math.ceil(totalOrders / ORDER_PAGE))
+    const safeOrderPage = Math.min(orderPage, orderPages)
+    const { results: orders } = await db
+      .prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?')
+      .bind(user.id, ORDER_PAGE, (safeOrderPage - 1) * ORDER_PAGE)
+      .all<Order>()
+    const LOG_PAGE = 20
+    const logPage = Math.max(1, Math.min(1000, toInt(c.req.query('logpage'), 1)))
+    const totalLogs = (await db.prepare('SELECT COUNT(*) AS n FROM point_logs WHERE user_id = ?').bind(user.id).first<{ n: number }>())?.n ?? 0
+    const logPages = Math.max(1, Math.ceil(totalLogs / LOG_PAGE))
+    const safeLogPage = Math.min(logPage, logPages)
     const { results: logs } = await db
-      .prepare('SELECT * FROM point_logs WHERE user_id = ? ORDER BY id DESC LIMIT 50')
-      .bind(user.id)
+      .prepare('SELECT * FROM point_logs WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?')
+      .bind(user.id, LOG_PAGE, (safeLogPage - 1) * LOG_PAGE)
       .all<{ id: number; delta: number; balance_after: number; type: string; note: string; created_at: string }>()
 
     // 签到状态与连续天数（北京时间自然日）
@@ -2091,6 +2564,40 @@ ${items}
       )
       .bind(nowIso(), user.id)
       .all<{ id: number; code: string; name: string; discount_points: number; min_points: number; expires_at: string | null }>()
+    // 已使用 / 已过期的优惠券
+    const { results: usedCoupons } = await db
+      .prepare(
+        `SELECT c.code, c.name, c.discount_points, c.expires_at, r.created_at AS used_at, o.order_no, o.status AS order_status
+         FROM coupon_redemptions r JOIN coupons c ON c.id = r.coupon_id LEFT JOIN orders o ON o.id = r.order_id
+         WHERE r.user_id = ? ORDER BY r.id DESC LIMIT 20`,
+      )
+      .bind(user.id)
+      .all<{ code: string; name: string; discount_points: number; expires_at: string | null; used_at: string; order_no: string | null; order_status: string | null }>()
+    const { results: expiredCoupons } = await db
+      .prepare(
+        `SELECT c.code, c.name, c.discount_points, c.expires_at FROM coupons c
+         WHERE c.status = 'active' AND c.expires_at IS NOT NULL AND c.expires_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM coupon_redemptions r WHERE r.coupon_id = c.id AND r.user_id = ?)
+         ORDER BY c.id DESC LIMIT 20`,
+      )
+      .bind(nowIso(), user.id)
+      .all<{ code: string; name: string; discount_points: number; expires_at: string }>()
+    // 我的收藏（文章）
+    const { results: favs } = await db
+      .prepare(
+        `SELECT p.title, p.slug, p.published_at, p.created_at, f.created_at AS fav_at
+         FROM post_favs f JOIN posts p ON p.id = f.post_id AND p.status = 'published'
+         WHERE f.user_id = ? ORDER BY f.created_at DESC LIMIT 50`,
+      )
+      .bind(user.id)
+      .all<{ title: string; slug: string; published_at: string | null; created_at: string; fav_at: string }>()
+    // 登录设备（当前浏览器会话标记）
+    const currentHash = await sha256Hex(sessionToken(c) || '')
+    const { results: sessRows } = await db
+      .prepare('SELECT token_hash, created_at, expires_at, user_agent FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 20')
+      .bind(user.id, nowIso())
+      .all<{ token_hash: string; created_at: string; expires_at: string; user_agent: string | null }>()
+    const sessions = sessRows ?? []
 
     return c.html(
       <Layout nonce={c.get('nonce')} title="个人中心" settings={settings} user={user} active="me" ok={ok} err={err}>
@@ -2164,62 +2671,146 @@ ${items}
           </div>
         </section>
 
-        {coupons.length > 0 ? (
+        {coupons.length > 0 || usedCoupons.length > 0 || expiredCoupons.length > 0 ? (
           <section class="section">
             <h2>我的优惠券</h2>
-            <div class="coupon-list">
-              {coupons.map((cp) => (
-                <div class="coupon-card">
-                  <div>
-                    <strong>{cp.name || cp.code}</strong>
-                    <div class="muted small">
-                      券码：<code>{cp.code}</code>
-                      {cp.min_points > 0 ? ` · 满 ${cp.min_points} 积分可用` : ''}
-                      {cp.expires_at ? ` · ${fmtDate(cp.expires_at)} 到期` : ''}
+            {coupons.length > 0 ? (
+              <>
+                <div class="coupon-list">
+                  {coupons.map((cp) => (
+                    <div class="coupon-card">
+                      <div>
+                        <strong>{cp.name || cp.code}</strong>
+                        <div class="muted small">
+                          券码：<code>{cp.code}</code>
+                          {cp.min_points > 0 ? ` · 满 ${cp.min_points} 积分可用` : ''}
+                          {cp.expires_at ? ` · ${fmtDate(cp.expires_at)} 到期` : ''}
+                        </div>
+                      </div>
+                      <div class="coupon-value">
+                        -{cp.discount_points}
+                        <small> 积分</small>
+                      </div>
                     </div>
-                  </div>
-                  <div class="coupon-value">
-                    -{cp.discount_points}
-                    <small> 积分</small>
-                  </div>
+                  ))}
                 </div>
+                <p class="muted small">在商品详情页兑换时填写券码即可抵扣。</p>
+              </>
+            ) : (
+              <p class="muted small">当前没有可用的优惠券。</p>
+            )}
+            {usedCoupons.length > 0 ? (
+              <>
+                <h3 class="sub-head">已使用</h3>
+                <div class="coupon-list coupon-list-muted">
+                  {usedCoupons.map((cp) => (
+                    <div class="coupon-card used">
+                      <div>
+                        <strong>{cp.name || cp.code}</strong>
+                        <div class="muted small">
+                          券码：<code>{cp.code}</code> · {fmtDate(cp.used_at)} 使用{cp.order_no ? ` · 订单 ${cp.order_no}` : ''}
+                          {cp.order_status === 'refunded' ? '（订单已退款）' : ''}
+                        </div>
+                      </div>
+                      <div class="coupon-value">
+                        -{cp.discount_points}
+                        <small> 积分</small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+            {expiredCoupons.length > 0 ? (
+              <>
+                <h3 class="sub-head">已过期</h3>
+                <div class="coupon-list coupon-list-muted">
+                  {expiredCoupons.map((cp) => (
+                    <div class="coupon-card expired">
+                      <div>
+                        <strong>{cp.name || cp.code}</strong>
+                        <div class="muted small">
+                          券码：<code>{cp.code}</code> · {fmtDate(cp.expires_at)} 已过期
+                        </div>
+                      </div>
+                      <div class="coupon-value">
+                        -{cp.discount_points}
+                        <small> 积分</small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+          </section>
+        ) : null}
+
+        {favs.length > 0 ? (
+          <section class="section">
+            <h2>我的收藏</h2>
+            <ul class="fav-list">
+              {favs.map((f) => (
+                <li>
+                  <a href={`/blog/${encodeURIComponent(f.slug)}`}>{f.title}</a>
+                  <span class="muted small">收藏于 {fmtDate(f.fav_at)}</span>
+                  <form method="post" action={`/blog/${encodeURIComponent(f.slug)}/fav`} class="inline-form">
+                    <input type="hidden" name="next" value="/me" />
+                    <button class="btn btn-sm ghost" type="submit">取消收藏</button>
+                  </form>
+                </li>
               ))}
-            </div>
-            <p class="muted small">在商品详情页兑换时填写券码即可抵扣。</p>
+            </ul>
           </section>
         ) : null}
 
         <section class="section">
-          <h2>我的订单</h2>
+          <div class="section-head">
+            <h2>我的订单</h2>
+            <span class="muted small">共 {totalOrders} 单</span>
+          </div>
           {orders.length === 0 ? (
             <p class="empty">
               还没有兑换记录，去<a href="/shop">积分商城</a>看看。
             </p>
           ) : (
-            <div class="order-list">
-              {orders.map((o) => (
-                <div class="order-card">
-                  <div class="order-head">
-                    <div>
-                      <strong>{o.product_title}</strong>
-                      {o.status === 'refunded' ? <span class="badge bad">已退款</span> : null}
-                      <div class="muted small">
-                        订单号：{o.order_no} · {fmtDateTime(o.created_at)}
-                        {o.discount_points && o.discount_points > 0 ? ` · 优惠券 ${o.coupon_code} 抵扣 ${o.discount_points}` : ''}
+            <>
+              <div class="order-list">
+                {orders.map((o) => (
+                  <div class="order-card">
+                    <div class="order-head">
+                      <div>
+                        <strong>{o.product_title}</strong>
+                        {o.status === 'refunded' ? <span class="badge bad">已退款</span> : null}
+                        <div class="muted small">
+                          订单号：{o.order_no} · {fmtDateTime(o.created_at)}
+                          {o.discount_points && o.discount_points > 0 ? ` · 优惠券 ${o.coupon_code} 抵扣 ${o.discount_points}` : ''}
+                        </div>
+                      </div>
+                      <div class="order-actions">
+                        <span class="price-tag">-{o.points_cost} 积分</span>
+                        <a class="btn btn-sm ghost" href={`/me/orders/${o.id}`}>
+                          详情
+                        </a>
                       </div>
                     </div>
-                    <span class="price-tag">-{o.points_cost} 积分</span>
+                    <div class="order-body">
+                      <span class="muted small">{o.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：'}</span>
+                      {o.status === 'refunded' ? (
+                        <p class="notice err small">该订单已退款，交付内容已作废{o.refund_note ? `（${o.refund_note}）` : ''}。</p>
+                      ) : (
+                        <>
+                          <pre class="code-box">{o.delivery_content}</pre>
+                          <button type="button" class="btn btn-sm ghost copy-btn" data-copy={o.delivery_content}>
+                            复制内容
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div class="order-body">
-                    <span class="muted small">{o.delivery_type === 'card' ? '卡密 / 账号内容：' : '交付内容：'}</span>
-                    <pre class="code-box">{o.delivery_content}</pre>
-                    <button type="button" class="btn btn-sm ghost copy-btn" data-copy={o.delivery_content}>
-                      复制内容
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+              <Pager page={safeOrderPage} totalPages={orderPages} basePath="/me" params={{ logpage: safeLogPage > 1 ? String(safeLogPage) : undefined }} />
+            </>
           )}
         </section>
 
@@ -2258,9 +2849,44 @@ ${items}
               </table>
             </div>
           )}
+          <Pager page={safeLogPage} totalPages={logPages} basePath="/me" param="logpage" params={{ page: safeOrderPage > 1 ? String(safeOrderPage) : undefined }} />
         </section>
 
         <section class="section card" id="security">
+          <h2>个人资料</h2>
+          <form method="post" action="/me/profile" class="form">
+            <div class="grid-2">
+              <label>
+                昵称
+                <input type="text" name="nickname" value={user.nickname || ''} maxlength={30} placeholder="怎么称呼你" autocomplete="nickname" />
+              </label>
+              <label>
+                头像地址（可选）
+                <input type="text" name="avatar" value={user.avatar || ''} maxlength={300} placeholder="/img/2026/12/xxx.png 或 https://…" autocomplete="off" spellcheck={false} />
+              </label>
+            </div>
+            <span class="hint">头像填图片地址：可先上传到图床或后台图片库，再粘贴链接；留空则不显示头像。</span>
+            <button class="btn" type="submit">保存资料</button>
+          </form>
+          <hr class="sep" />
+          <h2>修改邮箱</h2>
+          <p class="muted small">
+            当前邮箱：<strong>{user.email}</strong>。修改后请用新邮箱登录，验证码与通知也会发到新邮箱。
+          </p>
+          <form method="post" action="/me/email" class="form">
+            <div class="grid-2">
+              <label>
+                新邮箱
+                <input type="email" name="email" required maxlength={120} placeholder="new@example.com" autocomplete="email" />
+              </label>
+              <label>
+                当前密码
+                <input type="password" name="password" required autocomplete="current-password" />
+              </label>
+            </div>
+            <button class="btn" type="submit">更新邮箱</button>
+          </form>
+          <hr class="sep" />
           <h2>账号安全</h2>
           <p class="muted small">
             两步验证：<strong>{user.totp_enabled ? '已开启' : '未开启'}</strong> ·{' '}
@@ -2272,19 +2898,63 @@ ${items}
               <input type="password" name="current" required autocomplete="current-password" />
             </label>
             <label>
-              新密码（至少 8 位）
+              新密码（至少 8 位，不能纯数字或过于常见）
               <input type="password" name="password" required minlength={8} autocomplete="new-password" />
             </label>
             <button class="btn" type="submit">
               修改密码
             </button>
           </form>
+          <h3 class="sub-head">登录设备</h3>
+          <ul class="sess-list">
+            {sessions.map((s) => (
+              <li>
+                <div>
+                  <strong>{s.token_hash === currentHash ? '当前设备' : '其他设备'}</strong>
+                  <div class="muted small">
+                    {fmtDateTime(s.created_at)} 登录 · 有效期至 {fmtDate(s.expires_at)} · {(s.user_agent || '未知浏览器').slice(0, 80)}
+                  </div>
+                </div>
+                {s.token_hash === currentHash ? (
+                  <span class="badge ok">本机</span>
+                ) : (
+                  <form method="post" action="/me/sessions/revoke" class="inline-form">
+                    <input type="hidden" name="token_hash" value={s.token_hash} />
+                    <button class="btn btn-sm ghost" type="submit">
+                      退出该设备
+                    </button>
+                  </form>
+                )}
+              </li>
+            ))}
+          </ul>
           <form method="post" action="/me/logout-all" class="inline-form">
             <button class="btn ghost" type="submit">
               退出所有设备
             </button>
             <span class="muted small">修改密码或退出所有设备后，其他设备上的登录会立即失效。</span>
           </form>
+          <hr class="sep" />
+          <h2>注销账号</h2>
+          <p class="muted small">
+            注销后当前账号将无法登录：邮箱、昵称、头像与密码会被清除，评论显示为「已注销用户」；已兑换的订单与积分流水按合规要求保留，但不再与你的登录信息关联。此操作不可撤销。
+          </p>
+          <details class="danger-zone">
+            <summary>我要注销账号</summary>
+            <form method="post" action="/me/delete" class="form">
+              <label>
+                当前密码
+                <input type="password" name="password" required autocomplete="current-password" />
+              </label>
+              <label>
+                输入「注销」确认
+                <input type="text" name="confirm" required placeholder="注销" autocomplete="off" />
+              </label>
+              <button class="btn danger" type="submit" data-confirm="确定要注销账号吗？此操作不可撤销。">
+                确认注销账号
+              </button>
+            </form>
+          </details>
         </section>
       </Layout>,
     )
@@ -2352,7 +3022,8 @@ ${items}
     const db = c.env.DB
     const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
     if (!fresh || !(await verifyPassword(current, fresh.password_hash))) return c.redirect(withMsg('/me', 'err', '当前密码不正确'))
-    if (nextPw.length < 8) return c.redirect(withMsg('/me', 'err', '新密码至少 8 位'))
+    const weak = weakPasswordReason(nextPw)
+    if (weak) return c.redirect(withMsg('/me', 'err', weak))
     const hash = await hashPassword(nextPw)
     await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hash, user.id).run()
     // 其他设备强制下线，当前设备换发新会话
@@ -2372,6 +3043,150 @@ ${items}
     }
     clearSessionCookie(c)
     return c.redirect(withMsg('/login', 'ok', '已退出所有设备，请重新登录'))
+  })
+
+  app.post('/me/profile', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const nickname = str(form.nickname).trim().slice(0, 30)
+    const avatar = str(form.avatar).trim().slice(0, 300)
+    if (avatar && !/^(https?:\/\/|\/img\/)/i.test(avatar)) return c.redirect(withMsg('/me', 'err', '头像地址需以 http(s):// 或 /img/ 开头'))
+    await db.prepare('UPDATE users SET nickname = ?, avatar = ? WHERE id = ?').bind(nickname || user.email.split('@')[0], avatar, user.id).run()
+    await audit(db, user, 'profile_update', `user:${user.id}`, avatar ? 'with avatar' : '', clientIp(c))
+    return c.redirect(withMsg('/me', 'ok', '资料已保存'))
+  })
+
+  app.post('/me/email', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const email = str(form.email).trim().toLowerCase()
+    const password = str(form.password)
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return c.redirect(withMsg('/me', 'err', '邮箱格式不正确，请检查后重试'))
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh || !(await verifyPassword(password, fresh.password_hash))) return c.redirect(withMsg('/me', 'err', '当前密码不正确'))
+    if (email === fresh.email.toLowerCase()) return c.redirect(withMsg('/me', 'err', '新邮箱与当前邮箱相同'))
+    const exists = await db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').bind(email, user.id).first()
+    if (exists) return c.redirect(withMsg('/me', 'err', '该邮箱已被其他账号使用'))
+    await db.prepare('UPDATE users SET email = ? WHERE id = ?').bind(email, user.id).run()
+    await audit(db, user, 'email_change', `user:${user.id}`, `${maskEmail(fresh.email)} → ${maskEmail(email)}`, clientIp(c))
+    return c.redirect(withMsg('/me', 'ok', `邮箱已更新为 ${email}，下次请用新邮箱登录`))
+  })
+
+  app.post('/me/sessions/revoke', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const tokenHash = str(form.token_hash).trim().slice(0, 100)
+    const current = await sha256Hex(sessionToken(c) || '')
+    if (!tokenHash) return c.redirect(withMsg('/me', 'err', '参数缺失'))
+    if (tokenHash === current) return c.redirect(withMsg('/me', 'err', '不能在这里撤销当前设备，请直接退出登录'))
+    const r = await db.prepare('DELETE FROM sessions WHERE token_hash = ? AND user_id = ?').bind(tokenHash, user.id).run()
+    await audit(db, user, 'session_revoke', `user:${user.id}`, (r.meta.changes ?? 0) === 1 ? 'ok' : 'not_found', clientIp(c))
+    return c.redirect(withMsg('/me', 'ok', (r.meta.changes ?? 0) === 1 ? '已退出该设备' : '该设备会话已失效'))
+  })
+
+  app.post('/me/delete', async (c) => {
+    if (!originOk(c)) return c.text('Forbidden', 403)
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const form = await c.req.parseBody()
+    const password = str(form.password)
+    const confirm = str(form.confirm).trim()
+    if (confirm !== '注销') return c.redirect(withMsg('/me', 'err', '请输入「注销」两个字确认'))
+    const fresh = await db.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first<User>()
+    if (!fresh || !(await verifyPassword(password, fresh.password_hash))) return c.redirect(withMsg('/me', 'err', '当前密码不正确'))
+    if (fresh.role === 'admin') {
+      const others = (await db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND id != ? AND COALESCE(status, 'active') != 'deleted'").bind(user.id).first<{ n: number }>())?.n ?? 0
+      if (others === 0) return c.redirect(withMsg('/me', 'err', '你是唯一的管理员，请先在后台把其他账号设为管理员后再注销'))
+    }
+    const anonEmail = `deleted-${fresh.id}@deleted.invalid`
+    const anonInvite = `DEL-${fresh.id}-${randomString('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 4)}`
+    await db
+      .prepare("UPDATE users SET email = ?, password_hash = '', nickname = '已注销用户', avatar = '', totp_enabled = 0, totp_secret = NULL, totp_recovery = NULL, invite_code = ?, status = 'deleted' WHERE id = ?")
+      .bind(anonEmail, anonInvite, user.id)
+      .run()
+    await db.prepare("UPDATE comments SET author_name = '已注销用户', author_email = '' WHERE user_id = ?").bind(user.id).run()
+    await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run()
+    await db.prepare('DELETE FROM auth_tokens WHERE user_id = ?').bind(user.id).run()
+    await db.prepare('DELETE FROM email_codes WHERE email = ?').bind(fresh.email.toLowerCase()).run()
+    await db.prepare('DELETE FROM stock_alerts WHERE email = ?').bind(fresh.email.toLowerCase()).run()
+    await db.prepare('DELETE FROM post_likes WHERE user_id = ?').bind(user.id).run()
+    await db.prepare('DELETE FROM post_favs WHERE user_id = ?').bind(user.id).run()
+    await audit(db, user, 'account_delete', `user:${user.id}`, maskEmail(fresh.email), clientIp(c))
+    clearSessionCookie(c)
+    return c.redirect(withMsg('/', 'ok', '账号已注销，感谢曾经来过'))
+  })
+
+  app.get('/me/orders/:id', async (c) => {
+    const user = c.get('user')
+    if (!user) return c.redirect(`/login?next=${encodeURIComponent('/me')}`)
+    const db = c.env.DB
+    const settings = await getSettings(db)
+    const id = toInt(c.req.param('id'), 0)
+    const order = await db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').bind(id, user.id).first<Order>()
+    if (!order) return c.notFound()
+    const { ok, err } = noticeFrom((k) => c.req.query(k))
+    const product = order.product_id ? await db.prepare('SELECT slug FROM products WHERE id = ?').bind(order.product_id).first<{ slug: string }>() : null
+    return c.html(
+      <Layout nonce={c.get('nonce')} title={`订单 ${order.order_no}`} settings={settings} user={user} active="me" ok={ok} err={err} seo={{ noindex: true }}>
+        <a class="back" href="/me">
+          ← 返回个人中心
+        </a>
+        <div class="page-head">
+          <h1>订单详情</h1>
+          <p class="muted">订单号 {order.order_no}</p>
+        </div>
+        <section class="section card">
+          <dl class="order-dl">
+            <dt>商品</dt>
+            <dd>{order.product_title}</dd>
+            <dt>状态</dt>
+            <dd>{order.status === 'refunded' ? <span class="badge bad">已退款</span> : <span class="badge ok">已完成</span>}</dd>
+            <dt>下单时间</dt>
+            <dd>{fmtDateTime(order.created_at)}</dd>
+            <dt>实付积分</dt>
+            <dd>
+              {order.points_cost} 积分{order.discount_points && order.discount_points > 0 ? `（优惠券 ${order.coupon_code || ''} 抵扣 ${order.discount_points}）` : ''}
+            </dd>
+            <dt>交付方式</dt>
+            <dd>{order.delivery_type === 'card' ? '卡密 / 账号内容' : '固定内容'}</dd>
+            {order.status === 'refunded' ? (
+              <>
+                <dt>退款时间</dt>
+                <dd>{fmtDateTime(order.refunded_at || order.updated_at || '')}</dd>
+                <dt>退款说明</dt>
+                <dd>{order.refund_note || '—'}</dd>
+              </>
+            ) : null}
+          </dl>
+          <h2>交付内容</h2>
+          {order.status === 'refunded' ? (
+            <p class="notice err small">该订单已退款，交付内容已作废。</p>
+          ) : (
+            <>
+              <pre class="code-box">{order.delivery_content}</pre>
+              <button type="button" class="btn btn-sm ghost copy-btn" data-copy={order.delivery_content}>
+                复制内容
+              </button>
+            </>
+          )}
+          {product ? (
+            <p class="muted small">
+              <a href={`/shop/${encodeURIComponent(product.slug)}`}>查看商品页 →</a>
+            </p>
+          ) : null}
+        </section>
+      </Layout>,
+    )
   })
 
   // ---------- 2FA management ----------
