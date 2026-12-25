@@ -2831,6 +2831,7 @@ html[data-skin="lilac"] .products {
 .pickup-foot-note { margin: 0; overflow-wrap: anywhere; }
 .pickup-help { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); padding: 0.15rem 1rem; }
 .pickup-help > summary { cursor: pointer; padding: 0.65rem 0; font-weight: 600; font-size: 0.9rem; color: var(--ink-2); }
+.pickup-help .muted { color: var(--ink-2); }
 .pickup-help ul { margin: 0 0 0.8rem; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.3rem; }
 .pickup-help code { overflow-wrap: anywhere; }
 .order-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.2rem; }
